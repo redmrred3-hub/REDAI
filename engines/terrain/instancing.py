@@ -1,0 +1,282 @@
+"""Terrain Instancing — Foliage, rocks, trees, and other instance generation."""
+from __future__ import annotations
+
+import logging
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+log = logging.getLogger("red_ai.terrain.instancing")
+
+
+@dataclass
+class Instance:
+    """Single instance (grass clump, rock, tree)."""
+    name: str  # Model/asset name
+    position: np.ndarray  # (3,) float32
+    rotation: np.ndarray    # (4,) quaternion float32
+    scale: np.ndarray       # (3,) float32
+    material: Optional[str] = None  # Texture/splatmap index
+    properties: Dict[str, Any] = None  # Custom properties
+
+
+@dataclass
+class InstancingConfig:
+    """Configuration for terrain instancing."""
+    grass_density: float = 0.01
+    rock_density: float = 0.001
+    tree_density: float = 0.0005
+    max_grass_clumps: int = 10000
+    max_rocks: int = 500
+    max_trees: int = 200
+    height_range: Tuple[float, float] = (0.0, 1.0)
+    slope_range: Tuple[float, float] = (0.0, 90.0)
+    valid_material_layers: List[int] = None  # Splatmap layers where instances can appear
+    sea_level: float = 0.0
+
+
+class TerrainInstancing:
+    """Generates instances of foliage, rocks, and trees on terrain."""
+
+    def __init__(self, core: Any):
+        self.core = core
+
+    def generate_instances(self, terrain_data: Any, splatmap: np.ndarray,
+                           config: InstancingConfig) -> Dict[str, List[Instance]]:
+        """Generate all types of instances on the terrain."""
+        instances = {
+            "grass": [],
+            "rocks": [],
+            "trees": [],
+        }
+
+        heightmap = terrain_data.heightmap
+        h, w = heightmap.shape
+        valid_materials = set(config.valid_material_layers) if config.valid_material_layers else set(range(4))
+
+        # Generate grass instances
+        grass_count = min(
+            int(config.grass_density * h * w),
+            config.max_grass_clumps
+        )
+        grass_instances = self._generate_grass(heightmap, splatmap, grass_count, config,
+                                               valid_materials, "grass")
+        instances["grass"] = grass_instances
+
+        # Generate rock instances
+        rock_count = min(
+            int(config.rock_density * h * w),
+            config.max_rocks
+        )
+        rock_instances = self._generate_rocks(heightmap, splatmap, rock_count, config,
+                                              valid_materials)
+        instances["rocks"] = rock_instances
+
+        # Generate tree instances
+        tree_count = min(
+            int(config.tree_density * h * w),
+            config.max_trees
+        )
+        tree_instances = self._generate_trees(heightmap, splatmap, tree_count, config,
+                                              valid_materials)
+        instances["trees"] = tree_instances
+
+        log.info(f"Generated instances: {sum(len(v) for v in instances.values())} total "
+                 f"({len(grass_instances)} grass, {len(rock_instances)} rocks, {len(tree_instances)} trees)")
+        return instances
+
+    def _is_valid_position(self, x: int, z: int, heightmap: np.ndarray,
+                          config: InstancingConfig) -> bool:
+        """Check if position is valid for instances."""
+        if x < 0 or x >= heightmap.shape[1] or z < 0 or z >= heightmap.shape[0]:
+            return False
+
+        height = heightmap[z, x]
+
+        # Check height range
+        if height < config.height_range[0] or height > config.height_range[1]:
+            return False
+
+        # Check slope
+        if height > 0:
+            slope = abs(heightmap[max(0, z-1):min(heightmap.shape[0], z+2),
+                                   max(0, x-1):min(heightmap.shape[1], x+2)].mean())
+            slope_deg = np.degrees(np.arctan(slope))
+            if slope_deg > config.slope_range[1]:
+                return False
+
+        # Check material layer
+        if config.valid_material_layers:
+            layer_idx = min(z * heightmap.shape[1] + x % (100 // len(config.valid_material_layers)),
+                          len(config.valid_material_layers) - 1)
+            if layer_idx not in config.valid_material_layers:
+                return False
+
+        return True
+
+    def _generate_grass(self, heightmap: np.ndarray, splatmap: np.ndarray,
+                        count: int, config: InstancingConfig,
+                        valid_materials: set, name: str) -> List[Instance]:
+        """Generate grass clump instances."""
+        instances = []
+        h, w = heightmap.shape
+
+        # Sample random positions
+        attempts = 0
+        while len(instances) < count and attempts < count * 10:
+            attempts += 1
+
+            # Random position
+            x = random.randint(0, w - 1)
+            z = random.randint(0, h - 1)
+
+            if not self._is_valid_position(x, z, heightmap, config):
+                continue
+
+            # Height at position
+            height = heightmap[z, x]
+
+            # Random rotation
+            roll = random.uniform(0, 2 * 3.14159)
+            rot = self._euler_to_quat([0, 0, roll])
+
+            # Random scale
+            scale = random.uniform(0.5, 2.0)
+
+            # Material based on splatmap
+            if config.valid_material_layers:
+                # Sample splatmap at this position
+                s_x, s_z = int(x / w * splatmap.shape[1]), int(z / h * splatmap.shape[0])
+                s_x = min(s_x, splatmap.shape[1] - 1)
+                s_z = min(s_z, splatmap.shape[0] - 1)
+                material_weights = splatmap[s_z, s_x]
+                material_idx = np.argmax(material_weights)
+                material = f"grass_{material_idx}" if material_idx < len(self.DEFAULT_LAYERS) else "default"
+            else:
+                material = name
+
+            # Position
+            pos = np.array([float(x) / w * config.world_size[0] - config.world_size[0] / 2,
+                           0.0,
+                           float(z) / h * config.world_size[1] - config.world_size[1] / 2])
+
+            instance = Instance(
+                name=f"{name}_{len(instances)}",
+                position=pos,
+                rotation=rot,
+                scale=np.array([scale, scale, scale]),
+                material=material,
+            )
+            instances.append(instance)
+
+        return instances
+
+    def _generate_rocks(self, heightmap: np.ndarray, splatmap: np.ndarray,
+                        count: int, config: InstancingConfig,
+                        valid_materials: set) -> List[Instance]:
+        """Generate rock instances."""
+        instances = []
+        h, w = heightmap.shape
+        valid_material = config.valid_material_layers[0] if config.valid_material_layers else 0
+
+        attempts = 0
+        while len(instances) < count and attempts < count * 10:
+            attempts += 1
+
+            x = random.randint(0, heightmap.shape[1] - 1)
+            z = random.randint(0, heightmap.shape[0] - 1)
+
+            if not self._is_valid_position(x, z, heightmap, config):
+                continue
+
+            height = heightmap[z, x]
+
+            # Rocks prefer steeper areas
+            if height < 0.3:
+                continue
+
+            # Random rotation
+            rot_x = random.uniform(0, 3.14159)
+            rot_y = random.uniform(0, 3.14159)
+            rot_z = random.uniform(0, 3.14159)
+            rot = self._euler_to_quat([rot_x, rot_y, rot_z])
+
+            # Scale rocks larger than grass
+            scale = random.uniform(1.0, 5.0)
+
+            pos = np.array([float(x) / heightmap.shape[1] * 100 - 50,
+                           0.0,
+                           float(z) / heightmap.shape[0] * 100 - 50])
+
+            instance = Instance(
+                name=f"rock_{len(instances)}",
+                position=pos,
+                rotation=rot,
+                scale=np.array([scale, scale, scale]),
+                material="rock",
+            )
+            instances.append(instance)
+
+        return instances
+
+    def _generate_trees(self, heightmap: np.ndarray, splatmap: np.ndarray,
+                        count: int, config: InstancingConfig,
+                        valid_materials: set) -> List[Instance]:
+        """Generate tree instances."""
+        instances = []
+        h, w = heightmap.shape
+
+        # Trees prefer moderate heights and flat areas
+        attempts = 0
+        while len(instances) < count and attempts < count * 10:
+            attempts += 1
+
+            x = random.randint(0, heightmap.shape[1] - 1)
+            z = random.randint(0, heightmap.shape[0] - 1)
+
+            if not self._is_valid_position(x, z, heightmap, config):
+                continue
+
+            height = heightmap[z, x]
+
+            # Trees prefer middle heights
+            if height < 0.4 or height > 0.8:
+                continue
+
+            # Random rotation
+            rot_y = random.uniform(0, 2 * 3.14159)
+            rot = self._euler_to_quat([0, rot_y, 0])
+
+            # Scale
+            scale = random.uniform(2.0, 8.0)
+
+            pos = np.array([float(x) / heightmap.shape[1] * 100 - 50,
+                           0.0,
+                           float(z) / heightmap.shape[0] * 100 - 50])
+
+            instance = Instance(
+                name=f"tree_{len(instances)}",
+                position=pos,
+                rotation=rot,
+                scale=np.array([scale, scale, scale]),
+                material="tree",
+            )
+            instances.append(instance)
+
+        return instances
+
+    @staticmethod
+    def _euler_to_quat(euler: List[float]) -> np.ndarray:
+        x, y, z = euler
+        cx, sx = np.cos(x * 0.5), np.sin(x * 0.5)
+        cy, sy = np.cos(y * 0.5), np.sin(y * 0.5)
+        cz, sz = np.cos(z * 0.5), np.sin(z * 0.5)
+        return np.array([
+            sx * cy * cz - cx * sy * sz,
+            cx * sy * cz + sx * cy * sz,
+            cx * cy * sz - sx * sy * cz,
+            cx * cy * cz + sx * sy * sz
+        ], dtype=np.float32)

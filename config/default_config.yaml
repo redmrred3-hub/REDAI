@@ -1,110 +1,245 @@
-# RED AI — Master Configuration
-app:
-  name: "RED AI"
-  system_name: "RED AI CORE"
-  version: "1.0.0"
-  environment: "auto" # auto | kaggle | local
-  log_level: "INFO"
+# RED AI CORE — Default Configuration
+# This file configures the complete 12-stage RED AI CORE platform
 
-paths:
-  # Default workspace resolves dynamically to repo root locally or /kaggle/working/RED_AI_CORE on Kaggle
-  workspace: ""
-  assets_dir: "assets"
-  model_library_dir: "model_library"
-  exports_dir: "exports"
-  storage_dir: "storage"
-  logs_dir: "logs"
-  backups_dir: "backups"
-  third_party_dir: "third_party"
+# ─── Environment ──────────────────────────────────────────────────────
+environment: kaggle  # kaggle, local, or production
+verbose: true
+log_level: INFO
 
-datasets:
-  hunyuan3d_2_1_root: "/kaggle/input/datasets/volo000/red-ai-hunyuan3d-2-1-models/Hunyuan3D-2.1"
-  hunyuan3d_repo_subpath: "third_party/Hunyuan3D-2.1"
-  hunyuan3d_repo_url: "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git"
-  hunyuan3d_commit: "82920d643c0dc2f7bfd7255f45f62d386edfe60c"
-  shape_subfolder: "hunyuan3d-dit-v2-1"
-  shape_checkpoint_name: "model.fp16.ckpt"
-  shape_config_name: "config.yaml"
-  paint_subfolder: "hunyuan3d-paint-pbr-v2-1"
-
+# ─── GPU / Hardware ──────────────────────────────────────────────────
 gpu:
-  min_shape_vram_gb: 6.0
+  min_t2i_vram_gb: 5.5
+  min_shape_vram_gb: 9.5
   min_paint_vram_gb: 15.5
-  min_t2i_vram_gb: 3.5
-  enable_cpu_offload_below_vram_gb: 16.0
   low_vram_mode: true
-  unload_to_cpu_after_inference: true
+  enable_cpu_offload_below_vram_gb: 16.0
   staged_execution: true
   clear_cache_between_stages: true
 
-generation:
+# ─── Stage 1: Core Orchestrator ──────────────────────────────────────
+core:
+  task_queue_capacity: 1000
+  checkpoint_interval: 300  # seconds
+  auto_recovery: true
+  oom_recovery: true
+
+# ─── Stage 2: Intelligence Engine ────────────────────────────────────
+intelligence:
+  # Style/classifier settings
+  style_keywords:
+    - futuristic
+    - realistic
+    - cyberpunk
+    - military
+    - industrial
+    - medieval
+    - stylized
+    - minimalist
+  material_presets:
+    - military_armor
+    - weathered_concrete
+    - oak_wood
+    - brushed_steel
+    - carbon_fiber
+    - rusted_iron
+    - matte_plastic
+    - cyber_neon_metal
+    - gold_brass
+
+# ─── Stage 3: Text-to-3D Engine ──────────────────────────────────────
+text_to_3d:
+  # T2I settings
+  default_model_id: stabilityai/sd-turbo
+  fallback_model_id: stable-diffusion-v1-5/stable-diffusion-v1-5
+  default_steps: 4
+  default_guidance_scale: 0.0
+  default_seed: 1234
+  allow_procedural_fallback: true
+
+  # Image-to-3D settings
+  default_steps: 25
+  default_guidance: 5.0
+  default_octree_resolution: 256
+  default_seed: 1234
+  enable_background_removal: true
+  enable_project_image_colors: true
+
+# ─── Stage 4: Image-to-3D Engine ─────────────────────────────────────
+image_to_3d:
+  default_model_name: hunyuan3d_shape
   default_steps: 25
   default_guidance: 5.0
   default_octree_resolution: 256
   default_num_chunks: 12000
-  enable_flashvdm: true
   default_seed: 1234
   enable_background_removal: true
-  text_to_image:
-    enabled: true
-    model_id: "stabilityai/sd-turbo"
-    fallback_model_id: "stable-diffusion-v1-5/stable-diffusion-v1-5"
-    steps: 4
-    guidance_scale: 0.0
-    width: 512
-    height: 512
-    allow_procedural_fallback: true
+  unload_to_cpu_after_inference: true
 
+# ─── Stage 5: Geometry Engine ─────────────────────────────────────────
 geometry:
   target_max_faces: 100000
   min_faces_valid: 4
-  repair_normals: true
-  remove_degenerate_faces: true
-  remove_duplicate_vertices: true
   auto_uv_unwrap: true
-  default_export_formats:
-    - "glb"
-    - "obj"
+  remove_duplicate_vertices: true
+  remove_degenerate_faces: true
+  repair_normals: true
+  simplify_method: quadric  # quadric, decimate, cluster
 
-materials:
+# ─── Stage 6: Texture Engine ──────────────────────────────────────────
+texture:
   prefer_hunyuan_paint: true
-  fallback_to_procedural_pbr: true
-  default_texture_resolution: 1024
-  default_preset: "metallic_armor"
+  default_texture_resolution: 512
 
-blender:
-  target_version: "5.1"
-  executable_path: ""
-  host: "127.0.0.1"
-  port: 9876
-  connect_timeout_sec: 5.0
-  command_timeout_sec: 120.0
-  auto_launch_headless: false
-  require_confirmation_for_destructive: true
-  allowed_export_formats:
-    - "glb"
-    - "fbx"
-    - "obj"
-    - "stl"
-
-unreal:
-  target_version: "5.8"
-  unit_scale_cm: 100.0
-  prefer_format: "fbx"
-  enforce_naming_prefix: true
-  static_mesh_prefix: "SM_"
-  material_prefix: "M_"
-  texture_prefix: "T_"
-  max_recommended_triangles: 250000
-
-storage:
-  kaggle_working_limit_gb: 20.0
-  disk_warning_threshold_pct: 80.0
-  auto_checkpoint_interval_sec: 60
-  max_backups_retained: 10
-
+# ─── Stage 7: Browser Studio ──────────────────────────────────────────
 browser:
-  host: "0.0.0.0"
+  host: 0.0.0.0
   port: 7860
-  share_on_kaggle: true
-  theme: "dark_cyber_red_blue"
+  share: false  # Set true for public Gradio tunnel
+  mount_gradio: true
+
+# ─── Stage 7b: Animation System (NEW) ─────────────────────────────────
+animation:
+  default_fps: 30
+  default_duration: 1.0
+  enable_auto_rig: true
+  enable_procedural_animations: true
+  default_rig_preset: biped_simple
+  enable_animation_baking: true
+  enable_animation_retargeting: true
+  enable_layers: true
+  max_layers: 8
+
+# ─── Stage 7c: Terrain System (NEW) ───────────────────────────────────
+terrain:
+  enable_terrain_generation: true
+  default_size: [512, 512]
+  default_world_size: [1000.0, 1000.0]
+  default_max_height: 100.0
+  default_min_height: 0.0
+  default_noise_octaves: 6
+  default_erosion_iterations: 50000
+  default_lod_levels: 5
+  default_grass_density: 0.01
+  default_rock_density: 0.001
+  default_tree_density: 0.0005
+  enable_biome_masks: true
+  enable_collision: true
+
+# ─── Stage 7d: Mesh Optimization (NEW) ─────────────────────────────────
+optimization:
+  default_simplify_method: quadric
+  target_faces: 100000
+  enable_vertex_cache_opt: true
+  enable_overdraw_opt: true
+  enable_vertex_fetch_opt: true
+  enable_quantization: true
+  quantization_bits:
+    pos: 14
+    normal: 10
+    texcoord: 12
+
+# ─── Stage 8: Blender Bridge ──────────────────────────────────────────
+blender:
+  enable_auto_rig: true
+  enable_animation_layers: true
+  enable_terrain_creation: true
+  enable_optimization: true
+  default_preset: biped_simple
+  headless_mode: false
+  connect_timeout: 1.0
+
+  # Auto-rig presets
+  rig_presets:
+    biped_simple:
+      bone_count: 24
+      has_ik_chains: true
+      has_skinning: true
+    quadruped:
+      bone_count: 28
+      has_ik_chains: true
+      has_skinning: true
+    mechanical:
+      bone_count: 14
+      has_ik_chains: false
+      has_skinning: false
+
+# ─── Stage 9: Blender Controller ──────────────────────────────────────
+controller:
+  bridge_timeout: 1.0
+  async_operations: true
+  queue_size: 50
+
+# ─── Stage 10: Unreal Engine 5.8 Exporter ─────────────────────────────
+unreal:
+  target_version: 5.8
+  static_mesh_prefix: SM_
+  material_prefix: M_
+  texture_prefix: T_
+  max_recommended_triangles: 250000
+  unit_scale_cm: 100.0
+
+# ─── Stage 11: Model Library ──────────────────────────────────────────
+model_library:
+  enable_catalog: true
+  enable_search: true
+  enable_export_history: true
+  enable_asset_metadata: true
+
+# ─── Stage 12: Storage & Recovery ────────────────────────────────────
+storage:
+  checkpoint_interval: 300  # seconds
+  backup_include_outputs: true
+  backup_zip_verify: true
+  kaggle_working_limit_gb: 20.0
+  recovery_enabled: true
+
+# ─── External Libraries ──────────────────────────────────────────────
+external:
+  # ozz-animation integration
+  ozz_animation:
+    enabled: false
+    bind_dir: /opt/ozz
+    python_bindings: false
+
+  # meshoptimizer integration
+  meshoptimizer:
+    enabled: false
+    python_bindings: true  # via meshmagic
+
+  # Terrain3D integration
+  terrain3d:
+    enabled: false
+    reference_algo: heightfield_lod
+
+# ─── Pipeline Settings ────────────────────────────────────────────────
+pipeline:
+  default_stage: text_to_3d
+  stages:
+    - text_to_image
+    - image_to_3d
+    - geometry_process
+    - material_texture
+    - unreal_export
+
+  # Quality presets
+  quality:
+    - name: draft
+      description: Fast, low quality, interactive
+      stages:
+        - text_to_image: {steps: 10, guidance: 7.0}
+        - geometry_process: {target_faces: 10000}
+        - material_texture: {resolution: 256}
+
+    - name: production
+      description: Production quality, final assets
+      stages:
+        - text_to_image: {steps: 25, guidance: 7.0}
+        - geometry_process: {target_faces: 100000}
+        - material_texture: {resolution: 2048, preset: military_armor}
+
+    - name: showcase
+      description: Highest quality, showcase assets
+      stages:
+        - text_to_image: {steps: 50, guidance: 10.0}
+        - geometry_process: {target_faces: 500000}
+        - material_texture: {resolution: 4096, preset: gold_brass}

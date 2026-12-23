@@ -1,0 +1,447 @@
+"""Animation Baking — FK/IK baking, animation compression, export optimization."""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from engines.animation.engine import AnimationClip, AnimationEngine, Skeleton
+
+log = logging.getLogger("red_ai.animation.baking")
+
+
+@dataclass
+class BakeSettings:
+    """Settings for animation baking."""
+    bake_fk_to_ik: bool = True
+    bake_ik_to_fk: bool = False
+    simplify_tolerance: float = 0.001  # Keyframe reduction tolerance
+    remove_redundant_keys: bool = True
+    resample_fps: Optional[int] = None  # Resample to different FPS
+    trim_start: float = 0.0
+    trim_end: float = 0.0
+    loop_match: bool = True  # Ensure first/last frame match for looping
+
+
+class AnimationBaking:
+    """Animation baking and optimization."""
+
+    def __init__(self, core: Any):
+        self.core = core
+
+    def bake_fk_to_ik(self, clip: AnimationClip, skeleton: Skeleton,
+                      ik_chains: List[Dict[str, Any]],
+                      settings: Optional[BakeSettings] = None) -> AnimationClip:
+        """Bake FK animation to IK targets."""
+        settings = settings or BakeSettings()
+        log.info(f"Baking FK to IK for clip: {clip.name}")
+
+        # Create IK target tracks for each chain
+        new_tracks = dict(clip.tracks)  # Copy existing tracks
+
+        for chain in ik_chains:
+            root_name = chain["root"]
+            mid_name = chain["mid"]
+            tip_name = chain["tip"]
+            pole_name = chain.get("pole")
+
+            if not all(n in clip.tracks for n in [root_name, mid_name, tip_name]):
+                log.warning(f"Missing bones for IK chain: {chain}")
+                continue
+
+            # Compute IK target position from tip bone
+            tip_track = clip.tracks[tip_name]
+            num_frames = len(tip_track)
+
+            # Create IK target track (position of tip in world space)
+            ik_target_name = f"{tip_name}_ik_target"
+            ik_target_track = np.zeros((num_frames, 7), dtype=np.float32)
+            ik_target_track[:, 3] = 1.0  # identity quaternion
+
+            for frame in range(num_frames):
+                # Tip world position becomes IK target
+                ik_target_track[frame, :3] = tip_track[frame, :3]
+
+            new_tracks[ik_target_name] = ik_target_track
+
+            # Create pole vector track if pole bone exists
+            if pole_name and pole_name in clip.tracks:
+                pole_track = clip.tracks[pole_name]
+                pole_target_name = f"{tip_name}_pole_target"
+                pole_target_track = np.zeros((num_frames, 7), dtype=np.float32)
+                pole_target_track[:, 3] = 1.0
+
+                for frame in range(num_frames):
+                    pole_target_track[frame, :3] = pole_track[frame, :3]
+
+                new_tracks[pole_target_name] = pole_target_track
+
+        baked_clip = AnimationClip(
+            name=f"{clip.name}_ik_baked",
+            duration=clip.duration,
+            fps=clip.fps,
+            tracks=new_tracks,
+            skeleton_hierarchy=clip.skeleton_hierarchy,
+            events=clip.events,
+            metadata={**clip.metadata, "baked": "fk_to_ik"}
+        )
+
+        return baked_clip
+
+    def bake_ik_to_fk(self, clip: AnimationClip, skeleton: Skeleton,
+                      ik_chains: List[Dict[str, Any]],
+                      settings: Optional[BakeSettings] = None) -> AnimationClip:
+        """Bake IK animation back to FK (joint rotations)."""
+        settings = settings or BakeSettings()
+        log.info(f"Baking IK to FK for clip: {clip.name}")
+
+        new_tracks = dict(clip.tracks)
+
+        for chain in ik_chains:
+            root_name = chain["root"]
+            mid_name = chain["mid"]
+            tip_name = chain["tip"]
+            pole_name = chain.get("pole")
+
+            ik_target_name = f"{tip_name}_ik_target"
+            pole_target_name = f"{tip_name}_pole_target"
+
+            if ik_target_name not in clip.tracks:
+                log.warning(f"IK target not found: {ik_target_name}")
+                continue
+
+            # For each frame, solve IK to get joint rotations
+            ik_target_track = clip.tracks[ik_target_name]
+            pole_target_track = clip.tracks.get(pole_target_name)
+            num_frames = len(ik_target_track)
+
+            root_track = clip.tracks.get(root_name, np.zeros((num_frames, 7), dtype=np.float32))
+            mid_track = clip.tracks.get(mid_name, np.zeros((num_frames, 7), dtype=np.float32))
+            tip_track = clip.tracks.get(tip_name, np.zeros((num_frames, 7), dtype=np.float32))
+
+            # Initialize if not present
+            for track_name, track in [(root_name, root_track), (mid_name, mid_track), (tip_name, tip_track)]:
+                if track_name not in new_tracks:
+                    new_tracks[track_name] = np.zeros((num_frames, 7), dtype=np.float32)
+                    new_tracks[track_name][:, 3] = 1.0
+
+            for frame in range(num_frames):
+                target_pos = ik_target_track[frame, :3]
+                pole_pos = pole_target_track[frame, :3] if pole_target_track is not None else None
+
+                # Get bind positions
+                root_bind = self._get_bone_bind_pos(skeleton, root_name)
+                mid_bind = self._get_bone_bind_pos(skeleton, mid_name)
+                tip_bind = self._get_bone_bind_pos(skeleton, tip_name)
+
+                # Solve 2-bone IK
+                root_rot, mid_rot, tip_rot = self._solve_two_bone_ik(
+                    root_bind, mid_bind, tip_bind,
+                    target_pos, pole_pos
+                )
+
+                new_tracks[root_name][frame, :3] = root_bind
+                new_tracks[root_name][frame, 3:] = root_rot
+                new_tracks[mid_name][frame, :3] = mid_bind
+                new_tracks[mid_name][frame, 3:] = mid_rot
+                new_tracks[tip_name][frame, :3] = tip_bind
+                new_tracks[tip_name][frame, 3:] = tip_rot
+
+        baked_clip = AnimationClip(
+            name=f"{clip.name}_fk_baked",
+            duration=clip.duration,
+            fps=clip.fps,
+            tracks=new_tracks,
+            skeleton_hierarchy=clip.skeleton_hierarchy,
+            events=clip.events,
+            metadata={**clip.metadata, "baked": "ik_to_fk"}
+        )
+
+        return baked_clip
+
+    def _get_bone_bind_pos(self, skeleton: Skeleton, bone_name: str) -> np.ndarray:
+        for bone in skeleton.bones:
+            if bone["name"] == bone_name:
+                return np.array(bone.get("bind_pos", bone.get("pos", [0, 0, 0])), dtype=np.float32)
+        return np.zeros(3, dtype=np.float32)
+
+    def _solve_two_bone_ik(self, root_pos: np.ndarray, mid_pos: np.ndarray, tip_pos: np.ndarray,
+                           target_pos: np.ndarray, pole_pos: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Solve 2-bone IK chain analytically."""
+        # Bone lengths
+        upper_len = np.linalg.norm(mid_pos - root_pos)
+        lower_len = np.linalg.norm(tip_pos - mid_pos)
+        total_len = upper_len + lower_len
+
+        # Direction from root to target
+        to_target = target_pos - root_pos
+        target_dist = np.linalg.norm(to_target)
+
+        # Clamp to reachable distance
+        if target_dist > total_len * 0.999:
+            to_target = to_target / target_dist * total_len * 0.999
+            target_dist = np.linalg.norm(to_target)
+        if target_dist < 1e-6:
+            target_dist = 1e-6
+
+        # Law of cosines for knee/elbow angle
+        cos_angle = (upper_len**2 + lower_len**2 - target_dist**2) / (2 * upper_len * lower_len)
+        cos_angle = np.clip(cos_angle, -1.0, 1.0)
+        knee_angle = np.arccos(cos_angle)
+
+        # Angle at hip/shoulder
+        cos_hip = (upper_len**2 + target_dist**2 - lower_len**2) / (2 * upper_len * target_dist)
+        cos_hip = np.clip(cos_hip, -1.0, 1.0)
+        hip_angle = np.arccos(cos_hip)
+
+        # Build rotation quaternions
+        # Default bone direction (along -Z for legs, +X for arms typically)
+        bone_dir = (mid_pos - root_pos) / upper_len
+
+        # Rotation axis for hip
+        target_dir = to_target / target_dist
+        axis = np.cross(bone_dir, target_dir)
+        axis_norm = np.linalg.norm(axis)
+
+        if axis_norm > 1e-6:
+            axis = axis / axis_norm
+            hip_rot = self._axis_angle_to_quat(axis, hip_angle)
+        else:
+            hip_rot = np.array([0, 0, 0, 1], dtype=np.float32)
+
+        # Knee rotation around local X axis
+        knee_rot = self._axis_angle_to_quat(np.array([1, 0, 0], dtype=np.float32), -knee_angle)
+
+        # Tip bone typically doesn't rotate in 2-bone IK
+        tip_rot = np.array([0, 0, 0, 1], dtype=np.float32)
+
+        return hip_rot, knee_rot, tip_rot
+
+    def _axis_angle_to_quat(self, axis: np.ndarray, angle: float) -> np.ndarray:
+        half = angle * 0.5
+        s = np.sin(half)
+        return np.array([axis[0] * s, axis[1] * s, axis[2] * s, np.cos(half)], dtype=np.float32)
+
+    def optimize_clip(self, clip: AnimationClip, settings: Optional[BakeSettings] = None) -> AnimationClip:
+        """Optimize animation clip: remove redundant keys, resample, compress."""
+        settings = settings or BakeSettings()
+        log.info(f"Optimizing clip: {clip.name}")
+
+        new_tracks = {}
+
+        for bone_name, track in clip.tracks.items():
+            optimized_track = self._optimize_track(track, settings)
+            new_tracks[bone_name] = optimized_track
+
+        # Trim if needed
+        if settings.trim_start > 0 or settings.trim_end > 0:
+            start_frame = int(settings.trim_start * clip.fps)
+            end_frame = clip.num_frames() - int(settings.trim_end * clip.fps)
+            for bone_name in new_tracks:
+                new_tracks[bone_name] = new_tracks[bone_name][start_frame:end_frame]
+
+        # Ensure loop matching
+        if settings.loop_match and clip.duration > 0:
+            new_tracks = self._match_loop_frames(new_tracks)
+
+        optimized_clip = AnimationClip(
+            name=f"{clip.name}_optimized",
+            duration=(len(next(iter(new_tracks.values()))) / clip.fps) if new_tracks else clip.duration,
+            fps=clip.fps,
+            tracks=new_tracks,
+            skeleton_hierarchy=clip.skeleton_hierarchy,
+            events=clip.events,
+            metadata={**clip.metadata, "optimized": True}
+        )
+
+        return optimized_clip
+
+    def _optimize_track(self, track: np.ndarray, settings: BakeSettings) -> np.ndarray:
+        """Optimize a single bone track."""
+        if len(track) <= 2:
+            return track
+
+        # Remove redundant keys (keys that can be interpolated)
+        if settings.remove_redundant_keys:
+            track = self._remove_redundant_keys(track, settings.simplify_tolerance)
+
+        # Resample if requested
+        if settings.resample_fps and settings.resample_fps != 30:  # Assuming original 30fps
+            track = self._resample_track(track, 30, settings.resample_fps)
+
+        return track
+
+    def _remove_redundant_keys(self, track: np.ndarray, tolerance: float) -> np.ndarray:
+        """Remove keys that can be linearly interpolated within tolerance."""
+        if len(track) <= 2:
+            return track
+
+        # Douglas-Peucker style simplification for each channel
+        kept_indices = {0, len(track) - 1}
+
+        def simplify_channel(channel_data: np.ndarray, start: int, end: int):
+            if end - start <= 1:
+                return
+            # Line between start and end
+            t = np.linspace(0, 1, end - start + 1)
+            interp = channel_data[start] * (1 - t) + channel_data[end] * t
+            actual = channel_data[start:end+1]
+            errors = np.abs(actual - interp)
+            max_err_idx = np.argmax(errors) + start
+            if errors[max_err_idx - start] > tolerance:
+                kept_indices.add(max_err_idx)
+                simplify_channel(channel_data, start, max_err_idx)
+                simplify_channel(channel_data, max_err_idx, end)
+
+        # Check all 7 channels (pos + rot)
+        for ch in range(7):
+            simplify_channel(track[:, ch], 0, len(track) - 1)
+
+        # Rebuild track with kept keys
+        kept = sorted(kept_indices)
+        new_track = track[kept]
+        return new_track
+
+    def _resample_track(self, track: np.ndarray, src_fps: int, dst_fps: int) -> np.ndarray:
+        """Resample track from src_fps to dst_fps."""
+        src_duration = len(track) / src_fps
+        dst_frames = int(src_duration * dst_fps)
+
+        if dst_frames == len(track):
+            return track
+
+        new_track = np.zeros((dst_frames, 7), dtype=np.float32)
+        src_times = np.arange(len(track)) / src_fps
+        dst_times = np.arange(dst_frames) / dst_fps
+
+        for ch in range(7):
+            # Linear interpolation for position, SLERP for rotation
+            if ch < 3:  # Position
+                new_track[:, ch] = np.interp(dst_times, src_times, track[:, ch])
+            else:  # Rotation - SLERP
+                new_track[:, ch] = self._slerp_interpolate(dst_times, src_times, track[:, ch])
+
+        # Renormalize quaternions
+        quats = new_track[:, 3:]
+        norms = np.linalg.norm(quats, axis=1, keepdims=True)
+        new_track[:, 3:] = quats / np.maximum(norms, 1e-8)
+
+        return new_track
+
+    def _slerp_interpolate(self, dst_times: np.ndarray, src_times: np.ndarray, src_quats: np.ndarray) -> np.ndarray:
+        """SLERP interpolate quaternions."""
+        # Simplified: use scipy if available, otherwise linear + renormalize
+        try:
+            from scipy.spatial.transform import Rotation as R
+            from scipy.interpolate import interp1d
+
+            rots = R.from_quat(src_quats[:, [0, 1, 2, 3]])  # scipy uses x,y,z,w
+            slerp = R.from_slerp(src_times, rots)
+            interp_rots = slerp(dst_times)
+            return interp_rots.as_quat()  # returns x,y,z,w
+        except ImportError:
+            # Fallback: linear interpolation + renormalize
+            result = np.zeros((len(dst_times), 4), dtype=np.float32)
+            for ch in range(4):
+                result[:, ch] = np.interp(dst_times, src_times, src_quats[:, ch])
+            norms = np.linalg.norm(result, axis=1, keepdims=True)
+            return result / np.maximum(norms, 1e-8)
+
+    def _match_loop_frames(self, tracks: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        """Ensure first and last frames match for seamless looping."""
+        for bone_name, track in tracks.items():
+            if len(track) > 1:
+                # Average first and last frame
+                avg_pos = (track[0, :3] + track[-1, :3]) * 0.5
+                # For rotation, SLERP halfway
+                q1 = track[0, 3:]
+                q2 = track[-1, 3:]
+                avg_rot = self._slerp(q1, q2, 0.5)
+
+                track[0, :3] = avg_pos
+                track[0, 3:] = avg_rot
+                track[-1, :3] = avg_pos
+                track[-1, 3:] = avg_rot
+
+        return tracks
+
+    def _slerp(self, q1: np.ndarray, q2: np.ndarray, t: float) -> np.ndarray:
+        dot = np.clip(np.dot(q1, q2), -1.0, 1.0)
+        if dot < 0:
+            q2 = -q2
+            dot = -dot
+        if dot > 0.9995:
+            return q1 + t * (q2 - q1)
+        theta = np.arccos(dot)
+        sin_theta = np.sin(theta)
+        return (np.sin((1 - t) * theta) * q1 + np.sin(t * theta) * q2) / sin_theta
+
+    def export_for_engine(self, clip: AnimationClip, format: str = "gltf") -> Dict[str, Any]:
+        """Export clip in engine-ready format."""
+        if format == "gltf":
+            return self._export_gltf_animation(clip)
+        elif format == "unreal":
+            return self._export_unreal_animation(clip)
+        elif format == "unity":
+            return self._export_unity_animation(clip)
+        else:
+            raise ValueError(f"Unknown export format: {format}")
+
+    def _export_gltf_animation(self, clip: AnimationClip) -> Dict[str, Any]:
+        """Export as glTF animation data."""
+        # glTF animation format
+        samplers = []
+        channels = []
+        accessors = []
+        buffer_views = []
+        buffers = []
+
+        # This is a simplified version - full implementation would create proper glTF buffers
+        return {
+            "format": "gltf",
+            "name": clip.name,
+            "duration": clip.duration,
+            "tracks": {
+                bone: {
+                    "times": np.linspace(0, clip.duration, len(track)).tolist(),
+                    "positions": track[:, :3].tolist(),
+                    "rotations": track[:, 3:].tolist(),
+                }
+                for bone, track in clip.tracks.items()
+            }
+        }
+
+    def _export_unreal_animation(self, clip: AnimationClip) -> Dict[str, Any]:
+        """Export as Unreal Engine animation sequence data."""
+        return {
+            "format": "unreal",
+            "sequence_name": clip.name,
+            "frame_rate": clip.fps,
+            "num_frames": clip.num_frames(),
+            "tracks": {
+                bone: {
+                    "positions": track[:, :3].tolist(),
+                    "rotations": track[:, 3:].tolist(),
+                }
+                for bone, track in clip.tracks.items()
+            }
+        }
+
+    def _export_unity_animation(self, clip: AnimationClip) -> Dict[str, Any]:
+        """Export as Unity animation clip data."""
+        return {
+            "format": "unity",
+            "clip_name": clip.name,
+            "frame_rate": clip.fps,
+            "length": clip.duration,
+            "tracks": {
+                bone: {
+                    "positions": track[:, :3].tolist(),
+                    "rotations": track[:, 3:].tolist(),
+                }
+                for bone, track in clip.tracks.items()
+            }
+        }
