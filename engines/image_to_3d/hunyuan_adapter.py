@@ -1,0 +1,473 @@
+"""Stage 4: Tencent Hunyuan3D-2.1 Image-to-3D Generation Engine."""
+from __future__ import annotations
+
+import contextlib
+import logging
+from pathlib import Path
+import sys
+import time
+from typing import Any, Dict, Optional
+
+from PIL import Image, ImageFilter
+
+from core.exceptions import DatasetMissingError, DependencyError, GenerationError, GPUConstraintError, ModelLoadError
+
+log = logging.getLogger("red_ai.image_to_3d")
+
+
+def _extract_studio_matte(img: Image.Image) -> Image.Image:
+    """Fallback foreground segmentation for studio/white-backdrop renders when rembg is absent."""
+    import numpy as np
+    from scipy import ndimage
+
+    rgba = np.array(img.convert("RGBA"), dtype=np.uint8)
+    rgb = rgba[..., :3].astype(np.float32)
+    h, w = rgb.shape[:2]
+    if h < 16 or w < 16:
+        return img.convert("RGBA")
+
+    patch = max(4, min(14, min(h, w) // 16))
+    corners = [
+        rgb[:patch, :patch].reshape(-1, 3),
+        rgb[:patch, -patch:].reshape(-1, 3),
+        rgb[-patch:, :patch].reshape(-1, 3),
+        rgb[-patch:, -patch:].reshape(-1, 3),
+    ]
+    corner_means = np.array([c.mean(axis=0) for c in corners])
+    corner_stds = np.array([c.std(axis=0).mean() for c in corners])
+
+    # Only strip backdrop if perimeter corners look like a studio backdrop
+    if float(corner_stds.mean()) > 28.0 or float(np.max(np.ptp(corner_means, axis=0))) > 55.0:
+        return img.convert("RGBA")
+
+    bg_color = np.median(np.vstack(corners), axis=0)
+    dist = np.linalg.norm(rgb - bg_color[None, None, :], axis=2)
+
+    # Pixels close to border color + border-connected flood fill preserve bright interior parts
+    tol = max(24.0, min(52.0, 22.0 + float(corner_stds.mean()) * 1.4))
+    bg_candidate = dist < tol
+    labeled, _ = ndimage.label(bg_candidate)
+    border_labels = np.unique(
+        np.concatenate([labeled[0, :], labeled[-1, :], labeled[:, 0], labeled[:, -1]])
+    )
+    border_labels = border_labels[border_labels > 0]
+    if len(border_labels) == 0:
+        return img.convert("RGBA")
+
+    bg_connected = np.isin(labeled, border_labels)
+    fg_mask = ~bg_connected
+    fg_mask = ndimage.binary_fill_holes(fg_mask)
+    fg_mask = ndimage.binary_opening(fg_mask, iterations=1)
+    fg_ratio = float(fg_mask.mean())
+    if fg_ratio < 0.06 or fg_ratio > 0.94:
+        return img.convert("RGBA")
+
+    # Soft feather near edges
+    alpha = (fg_mask.astype(np.float32) * 255.0).clip(0, 255).astype(np.uint8)
+    alpha_img = Image.fromarray(alpha, mode="L").filter(ImageFilter.GaussianBlur(radius=1.0))
+    rgba[..., 3] = np.array(alpha_img, dtype=np.uint8)
+    return Image.fromarray(rgba, mode="RGBA")
+
+
+def _move_pipeline_device(pipeline: Any, device: str) -> None:
+    """Safely move Hunyuan3D pipeline and all nested nn.Module submodules between GPU and CPU RAM."""
+    if getattr(pipeline, "_redai_cpu_offload", False):
+        return
+    try:
+        if hasattr(pipeline, "to"):
+            pipeline.to(device)
+    except Exception:
+        pass
+    candidates = []
+    try:
+        candidates.extend(vars(pipeline).values())
+    except TypeError:
+        pass
+    comps = getattr(pipeline, "components", None)
+    if isinstance(comps, dict):
+        candidates.extend(comps.values())
+    for sub in candidates:
+        if sub is not None and hasattr(sub, "to"):
+            try:
+                sub.to(device)
+            except Exception:
+                pass
+
+
+def _center_and_pad_square(img: Image.Image, margin_ratio: float = 0.12) -> Image.Image:
+    """Tightly crop to non-transparent subject and center-pad on a square transparent canvas."""
+    import numpy as np
+
+    rgba = img.convert("RGBA")
+    arr = np.array(rgba)
+    mask = arr[..., 3] > 24
+    if not mask.any() or mask.all():
+        return rgba
+
+    ys, xs = np.where(mask)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    cropped = rgba.crop((x0, y0, x1, y1))
+    cw, ch = cropped.size
+    side = max(cw, ch)
+    canvas_side = max(side + 4, int(round(side / max(0.4, 1.0 - 2.0 * margin_ratio))))
+    canvas = Image.new("RGBA", (canvas_side, canvas_side), (0, 0, 0, 0))
+    canvas.paste(cropped, ((canvas_side - cw) // 2, (canvas_side - ch) // 2), cropped)
+    return canvas
+
+
+class HunyuanImageTo3DEngine:
+    """Lazy, memory-aware Hunyuan3D-2.1 image-to-shape engine reusing existing Kaggle checkpoints."""
+
+    MODEL_NAME = "hunyuan3d_shape"
+    ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+    def __init__(self, core: Any):
+        self.core = core
+        self._rembg_worker = None
+        self._register_model()
+
+    def _register_model(self) -> None:
+        min_vram = float(self.core.config.get("gpu.min_shape_vram_gb", 9.5))
+        self.core.models.register(
+            name=self.MODEL_NAME,
+            stage="image_to_3d",
+            loader=self._load_pipeline,
+            unloader=self._unload_pipeline,
+            min_vram_gb=min_vram,
+            metadata={"backbone": "Hunyuan3D-2.1", "conditioned_on": "image"},
+        )
+
+    def availability(self) -> Dict[str, Any]:
+        ds = self.core.config.dataset_paths()
+        gpu = self.core.hardware.gpu_status()
+        model_info = self.core.models.status().get(self.MODEL_NAME, {})
+        pipeline_file = ds["hunyuan_repo"] / "hy3dshape" / "hy3dshape" / "pipelines.py"
+        return {
+            "source_repo": pipeline_file.is_file(),
+            "dataset": ds["dataset_root"].is_dir(),
+            "shape_checkpoint": ds["shape_checkpoint"].is_file(),
+            "shape_config": ds["shape_config"].is_file(),
+            "weights_loaded": bool(model_info.get("loaded", False)),
+            "cuda_available": bool(gpu.get("cuda_available", False)),
+            "free_vram_gb": gpu.get("free_vram_gb", 0.0),
+            "mode": "image-to-3D shape (untextured)",
+            "dataset_root": str(ds["dataset_root"]),
+            "repo_path": str(ds["hunyuan_repo"]),
+        }
+
+    def _import_pipeline_classes(self):
+        ds = self.core.config.dataset_paths()
+        repo = ds["hunyuan_repo"]
+        shape_pkg_root = repo / "hy3dshape"
+        pipeline_file = shape_pkg_root / "hy3dshape" / "pipelines.py"
+        if not pipeline_file.is_file():
+            raise DatasetMissingError(
+                f"Hunyuan3D-2.1 source code is missing or incomplete at {repo} "
+                "(missing hy3dshape/hy3dshape/pipelines.py). Run: python scripts/kaggle_setup.py",
+                code="HUNYUAN_REPO_MISSING",
+            )
+        # Ensure inner package root sits at sys.path[0] ahead of repo root (which has a top-level hy3dshape/ folder)
+        if str(repo) not in sys.path:
+            sys.path.append(str(repo))
+        if str(shape_pkg_root) in sys.path:
+            sys.path.remove(str(shape_pkg_root))
+        sys.path.insert(0, str(shape_pkg_root))
+        try:
+            from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
+
+            return Hunyuan3DDiTFlowMatchingPipeline
+        except Exception as first:
+            raise DependencyError(
+                f"Hunyuan3D-2.1 pipeline import failed ({first}). "
+                "Verify pymeshlab, opencv-python-headless, scikit-image, transformers, diffusers, and einops.",
+                code="HUNYUAN_IMPORT_FAILED",
+            ) from first
+
+    def _load_pipeline(self):
+        avail = self.availability()
+        missing = [k for k in ("dataset", "shape_checkpoint", "shape_config") if not avail[k]]
+        if missing:
+            raise DatasetMissingError(
+                f"Missing Hunyuan3D-2.1 dataset files: {', '.join(missing)}. Expected under {avail['dataset_root']}.",
+                code="HUNYUAN_DATASET_MISSING",
+            )
+
+        import torch
+
+        self.core.models.clear_cuda_cache()
+        ds = self.core.config.dataset_paths()
+        subfolder = str(self.core.config.get("datasets.shape_subfolder", "hunyuan3d-dit-v2-1"))
+        pipeline_cls = self._import_pipeline_classes()
+
+        # Prefer from_single_file so smart_load_model never attempts a duplicate HuggingFace download
+        fp_kwargs = {
+            "model_path": str(ds["dataset_root"]),
+            "subfolder": subfolder,
+            "use_safetensors": False,
+            "variant": "fp16",
+            "dtype": torch.float16,
+            "device": "cuda",
+        }
+        if hasattr(pipeline_cls, "from_single_file"):
+            pipeline = pipeline_cls.from_single_file(
+                str(ds["shape_checkpoint"]),
+                str(ds["shape_config"]),
+                device="cuda",
+                dtype=torch.float16,
+                use_safetensors=False,
+                from_pretrained_kwargs=fp_kwargs,
+            )
+        else:
+            pipeline = pipeline_cls.from_pretrained(
+                str(ds["dataset_root"]),
+                subfolder=subfolder,
+                use_safetensors=False,
+                variant="fp16",
+                device="cuda",
+                dtype=torch.float16,
+            )
+
+        if bool(self.core.config.get("generation.enable_flashvdm", True)) and hasattr(pipeline, "enable_flashvdm"):
+            try:
+                pipeline.enable_flashvdm(enabled=True, mc_algo="mc", replace_vae=False)
+                log.info("Enabled FlashVDM hierarchical volume decoding (mc_algo=mc, replace_vae=False).")
+            except Exception as exc:
+                log.warning("Could not enable FlashVDM decoder (%s); using default volume decoder.", exc)
+
+        free_vram = float(avail.get("free_vram_gb", 0.0))
+        offload_threshold = float(self.core.config.get("gpu.enable_cpu_offload_below_vram_gb", 16.0))
+        low_vram = bool(self.core.config.get("gpu.low_vram_mode", True))
+        if (low_vram or free_vram < offload_threshold) and hasattr(pipeline, "enable_model_cpu_offload"):
+            try:
+                pipeline.enable_model_cpu_offload()
+                pipeline._redai_cpu_offload = True
+                log.info("Enabled Hunyuan3D model CPU offload (free_vram=%.2f GB).", free_vram)
+            except Exception as exc:
+                log.warning("Could not enable model CPU offload (%s); using stage-level CPU offload.", exc)
+
+        if low_vram and not getattr(pipeline, "_redai_cpu_offload", False):
+            # Park weights in System RAM until active inference begins
+            _move_pipeline_device(pipeline, "cpu")
+        self.core.models.clear_cuda_cache()
+
+        return pipeline
+
+    @staticmethod
+    def _unload_pipeline(pipeline: Any) -> None:
+        try:
+            if hasattr(pipeline, "maybe_free_model_hooks"):
+                pipeline.maybe_free_model_hooks()
+            _move_pipeline_device(pipeline, "cpu")
+        except Exception:
+            pass
+
+    def _prepare_image(self, image_path: Path, remove_background: bool) -> Image.Image:
+        img = Image.open(image_path)
+        has_transparency = False
+        if img.mode == "RGBA":
+            alpha_min, _ = img.getextrema()[3]
+            has_transparency = alpha_min < 250
+
+        if remove_background and not has_transparency:
+            try:
+                if self._rembg_worker is None:
+                    from hy3dshape.rembg import BackgroundRemover
+
+                    self._rembg_worker = BackgroundRemover()
+                img = self._rembg_worker(img.convert("RGB"))
+            except Exception as exc:
+                log.info("BackgroundRemover unavailable (%s); running studio corner-flood matte extractor.", exc)
+                img = _extract_studio_matte(img)
+        else:
+            img = img.convert("RGBA")
+
+        return _center_and_pad_square(img, margin_ratio=0.12)
+
+    def generate(
+        self,
+        image_path: Path | str,
+        steps: Optional[int] = None,
+        guidance: Optional[float] = None,
+        octree_resolution: Optional[int] = None,
+        num_chunks: Optional[int] = None,
+        seed: Optional[int] = None,
+        remove_background: Optional[bool] = None,
+        process_geometry: bool = True,
+        project_colors: bool = False,
+        export_formats: Optional[list[str]] = None,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        src = Path(image_path)
+        if not src.is_file():
+            raise GenerationError(f"Input image does not exist: {src}", code="MISSING_IMAGE")
+        if src.suffix.lower() not in self.ALLOWED_EXTENSIONS:
+            raise GenerationError(
+                f"Unsupported image extension '{src.suffix}'. Use PNG, JPG, JPEG, or WEBP.",
+                code="UNSUPPORTED_IMAGE",
+            )
+
+        steps_val = int(steps or self.core.config.get("generation.default_steps", 25))
+        guidance_val = float(guidance if guidance is not None else self.core.config.get("generation.default_guidance", 5.0))
+        octree_val = int(octree_resolution or self.core.config.get("generation.default_octree_resolution", 256))
+        chunks_val = int(num_chunks or self.core.config.get("generation.default_num_chunks", 12000))
+        seed_val = int(seed if seed is not None else self.core.config.get("generation.default_seed", 1234))
+        rembg_flag = bool(
+            self.core.config.get("generation.enable_background_removal", True)
+            if remove_background is None
+            else remove_background
+        )
+
+        if task_id:
+            self.core.tasks.update_progress(task_id, 15.0, "loading_hunyuan3d")
+
+        t0 = time.perf_counter()
+        pipeline = self.core.models.acquire(self.MODEL_NAME, require_cuda=True)
+
+        if task_id:
+            self.core.tasks.update_progress(task_id, 35.0, "preparing_image")
+
+        prepared_image = self._prepare_image(src, rembg_flag)
+
+        low_vram = bool(self.core.config.get("gpu.low_vram_mode", True))
+        unload_after = bool(self.core.config.get("gpu.unload_to_cpu_after_inference", True))
+
+        def _infer(steps: int, guidance: float, octree_resolution: int, num_chunks: int):
+            import torch
+
+            if low_vram and not getattr(pipeline, "_redai_cpu_offload", False):
+                _move_pipeline_device(pipeline, "cuda")
+
+            gen = torch.Generator().manual_seed(seed_val)
+            inf_ctx = torch.inference_mode() if hasattr(torch, "inference_mode") else contextlib.nullcontext()
+            with inf_ctx:
+                result = pipeline(
+                    image=prepared_image,
+                    num_inference_steps=steps,
+                    guidance_scale=guidance,
+                    generator=gen,
+                    octree_resolution=octree_resolution,
+                    num_chunks=num_chunks,
+                    output_type="trimesh",
+                    enable_pbar=True,
+                )
+            mesh = result[0]
+            del result
+            if isinstance(mesh, (list, tuple)):
+                mesh = mesh[0]
+            if not hasattr(mesh, "export"):
+                raise GenerationError(f"Unexpected mesh output type from Hunyuan3D-2.1: {type(mesh).__name__}")
+            return mesh
+
+        if task_id:
+            self.core.tasks.update_progress(task_id, 55.0, "generating_shape")
+
+        try:
+            mesh, recovery_info = self.core.recovery.run_with_gpu_recovery(
+                _infer,
+                {
+                    "steps": steps_val,
+                    "guidance": guidance_val,
+                    "octree_resolution": octree_val,
+                    "num_chunks": chunks_val,
+                },
+            )
+        finally:
+            if (low_vram or unload_after) and not getattr(pipeline, "_redai_cpu_offload", False):
+                # Keep weights warm in CPU RAM while immediately freeing CUDA VRAM after inference
+                _move_pipeline_device(pipeline, "cpu")
+            self.core.models.clear_cuda_cache()
+
+        out_dir = self.core.config.path("output_dir")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_stem = self.core.files.sanitize_filename(src.stem, fallback="image")
+        raw_glb = out_dir / f"RED_AI_{safe_stem}_{seed_val}.glb"
+
+        # Strip tiny isolated Marching Cubes floaters before UVs/export while preserving speed on high-poly meshes
+        if len(mesh.faces) <= 80000:
+            mesh = self.core.geometry._remove_floaters(mesh, min_face_ratio=0.002)
+
+        # Always generate fast box UV coordinates (~0.16s) so Blender & Material engines receive UVMap immediately
+        log.info("Generating fast box UVs for generated mesh (%d faces)...", len(mesh.faces))
+        mesh = self.core.geometry.generate_uvs(mesh, allow_xatlas=False)
+
+        log.info("Exporting generated mesh (%d verts, %d faces) to %s", len(mesh.vertices), len(mesh.faces), raw_glb.name)
+        mesh.export(str(raw_glb))
+        if not raw_glb.is_file() or raw_glb.stat().st_size < 256:
+            raise GenerationError("GLB export did not produce a valid file.", code="GLB_EXPORT_FAILED")
+
+        if task_id:
+            self.core.tasks.update_progress(task_id, 85.0, "validating_geometry")
+
+        geometry_report = None
+        final_path = raw_glb
+        exports: Dict[str, Any] = {"glb": {"path": str(raw_glb), "format": "glb", "size_bytes": raw_glb.stat().st_size}}
+        if process_geometry:
+            formats = export_formats or list(self.core.config.get("geometry.default_export_formats", ["glb", "obj"]))
+            log.info("Running fast geometry validation & export (%s)...", ", ".join(formats))
+            geometry_report = self.core.geometry.inspect(mesh, fast=True)
+            for fmt in formats:
+                ext = fmt.lower()
+                if ext == "glb":
+                    continue
+                target = raw_glb.with_suffix(f".{ext}")
+                exports[ext] = self.core.geometry.export_mesh(mesh, target, fmt=ext)
+
+        color_mode = "shape_only_with_uvs"
+        if project_colors:
+            # Save the background-removed RGBA cutout temporarily so projection uses the clean foreground
+            cutout_path = out_dir / f"RED_AI_{safe_stem}_{seed_val}_cutout.png"
+            prepared_image.save(str(cutout_path))
+            proj_glb = out_dir / f"RED_AI_{safe_stem}_{seed_val}_colored.glb"
+            tex_res = self.core.texture.apply_material(
+                mesh_path=raw_glb,
+                image_path=cutout_path,
+                output_path=proj_glb,
+                prefer_hunyuan_paint=False,
+                project_image_colors=True,
+            )
+            final_path = Path(tex_res["glb_path"])
+            exports["glb"] = {"path": str(final_path), "format": "glb", "size_bytes": final_path.stat().st_size}
+            color_mode = "image_projection_preview"
+
+        elapsed = round(time.perf_counter() - t0, 2)
+        log.info("Image-to-3D generation finished in %.2fs -> %s", elapsed, final_path.name)
+        self.core.understanding.context.active_image_path = str(src)
+        self.core.understanding.context.active_mesh_path = str(final_path)
+
+        asset_record = self.core.library.register_asset(
+            name=f"RED_AI_{safe_stem}",
+            source_type="image_to_3d",
+            mesh_path=final_path,
+            input_path=src,
+            prompt=f"Image-to-3D from {src.name}",
+            metadata={
+                "engine": "Hunyuan3D-2.1",
+                "color_mode": color_mode,
+                "steps": steps_val,
+                "guidance": guidance_val,
+                "octree_resolution": octree_val,
+                "seed": seed_val,
+                "duration_sec": elapsed,
+                "recovery": recovery_info,
+                "geometry": geometry_report,
+                "exports": exports,
+            },
+        )
+        self.core.logs.record_event("image_to_3d", "generate", "ok", {"asset_id": asset_record["asset_id"], "mesh": str(final_path)})
+
+        return {
+            "asset_id": asset_record["asset_id"],
+            "engine": "Hunyuan3D-2.1",
+            "color_mode": color_mode,
+            "mesh_path": str(final_path),
+            "glb_path": str(exports.get("glb", {}).get("path", final_path)),
+            "exports": exports,
+            "duration_sec": elapsed,
+            "recovery": recovery_info,
+            "geometry": geometry_report,
+            "message": (
+                f"Generated {final_path.name} in {elapsed}s via Hunyuan3D-2.1 "
+                f"(UVMap included; color_mode={color_mode})."
+            ),
+        }

@@ -1,0 +1,64 @@
+# RED AI CORE
+
+**RED AI** is a modular AI-powered 3D creation, mesh processing, PBR material generation, Unreal Engine 5.8 preparation, and Blender 5.1 automation platform.
+
+---
+
+## Architecture Overview (All 12 Stages)
+
+| Stage | Subsystem | Directory / Entry Point | Responsibility |
+| :--- | :--- | :--- | :--- |
+| **1** | RED AI CORE | [core/](core/), [config/](config/) | Initialization, YAML/env configuration, GPU/RAM/disk monitoring, lazy staged model lifecycle, task queue, structured logs, OOM recovery |
+| **2** | AI Understanding Engine | [intelligence/](intelligence/) | Natural-language intent classification, style/dimension/material extraction, session context tracking, model selection, output validation |
+| **3** | Text-to-3D Pipeline | [engines/text_to_3d/](engines/text_to_3d/) | Staged Text-to-Image (`diffusers`) → Hunyuan3D-2.1 on CUDA GPU, with an explicitly labeled CPU parametric fallback |
+| **4** | Image-to-3D (Hunyuan3D-2.1) | [engines/image_to_3d/](engines/image_to_3d/) | Lazy adapter for Tencent `Hunyuan3D-2.1` reusing `/kaggle/input/.../Hunyuan3D-2.1` weights without duplicate downloads |
+| **5** | 3D Geometry Engine | [engines/geometry/](engines/geometry/) | Mesh inspection, NaN/floater/degenerate repair, normal fixing, UV generation (`xatlas` / box projection), vertex AO & curvature baking, decimation, validated GLB/OBJ/PLY/STL export |
+| **6** | PBR Texture & Material Engine | [engines/texture/](engines/texture/) | Staged `Hunyuan3D-Paint` adapter + UV-space geometric AO/curvature raster baker + PBR map generator & `pygltflib` GLB packer + Cycles baking |
+| **7** | Browser Studio & Gradio UI | [browser/](browser/) | Dark futuristic RED/BLUE Web Studio (`browser/server.py`) + Gradio 5/6 Kaggle share launcher (`browser/app.py`) with multi-mesh/node GLB 3D viewport |
+| **8** | Blender 5.1 Intelligence | [blender/operations/](blender/operations/), [blender/validation/](blender/validation/) | Natural-language → allowlisted `bpy` actions: Hard Ops/BoxCutter workflows, armature rigging, keyframe & NLA animation baking, Cycles AO/Normal/Combined baking, preview rendering, and UE5 FBX export |
+| **9** | Blender 5.1 Controller & Bridge | [blender/controller/](blender/controller/), [blender/communication/](blender/communication/) | Blender detection, TCP JSON socket bridge (`bpy.app.timers` main-thread execution), headless/GUI launch, queue & recovery |
+| **10** | Unreal Engine 5.8 Exporter | [exports/unreal_exporter.py](exports/unreal_exporter.py) | `SM_`/`M_` naming conventions, meter→cm scale validation, UV/triangle checks, GLB/OBJ (+ FBX via Blender), UE 5.8 import report |
+| **11** | Model Library | [model_library/](model_library/) | SQLite catalog + JSON sidecars, project folders, SHA256 asset metadata, search, export history |
+| **12** | Automation & Recovery | [storage/](storage/) | Atomic checkpoints, explicit SHA256-verified ZIP backups, Zip-Slip-safe restore, Kaggle temporary 20 GB disk monitoring |
+
+---
+
+## Quick Start
+
+### 1. Kaggle GPU Notebook (Tesla T4, 14.56 GB VRAM)
+
+Open `scripts/RED_AI_Kaggle_Runner.ipynb` on Kaggle with **GPU T4**, **Internet**, and dataset `volo000/red-ai-hunyuan3d-2-1-models` attached (or run the equivalent commands):
+
+```bash
+pip install -r requirements-kaggle.txt
+python scripts/kaggle_setup.py
+python scripts/health_check.py
+python browser/app.py --share
+```
+
+> **Note:** `requirements-kaggle.txt` intentionally omits `torch`/`torchvision` so Kaggle's preinstalled CUDA PyTorch build is preserved.
+
+### 2. Local Windows 11 Workstation (Blender 5.1.1 & Browser Studio)
+
+```powershell
+.\scripts\install_local.ps1
+.\.venv\Scripts\python.exe browser\server.py
+```
+
+Open `http://127.0.0.1:7860` to launch the dark futuristic RED AI Web Studio.
+
+To connect live **Blender 5.1.1**, run inside Blender (or let `BlenderController` launch it when `BLENDER_EXECUTABLE` is configured):
+
+```powershell
+blender --python blender\communication\bridge_server.py
+```
+
+---
+
+## Verification & Honesty Notes
+
+- The original extensionless `RED-AI-CORE` notebook has been preserved untouched.
+- Hunyuan3D-2.1 shape weights (`hunyuan3d-dit-v2-1`) are image-conditioned, **not** text-conditioned; Text-to-3D runs a two-stage `Text → Image → 3D` workflow on GPU or an explicitly tagged `procedural_offline_synthesizer` fallback on CPU.
+- Hunyuan3D-Paint requires compiled C++/CUDA extensions (`custom_rasterizer`, `mesh_inpaint_processor`), paint weights, and >15.5 GB VRAM; when unavailable on T4, RED AI explicitly reports the gap and uses its UV-aware procedural PBR map packer.
+- Unreal Engine 5.8 integration produces validated asset bundles and import manifests; no live Unreal Editor RPC control is claimed.
+- See [documentation/COMPATIBILITY_AND_HARDWARE.md](documentation/COMPATIBILITY_AND_HARDWARE.md) and [documentation/VERIFICATION_STATUS.md](documentation/VERIFICATION_STATUS.md) for detailed checks.

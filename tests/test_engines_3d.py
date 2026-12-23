@@ -1,0 +1,293 @@
+"""Tests for Stages 3, 4, 5, 6: Text-to-3D, Image-to-3D, Geometry Processing, and PBR Materials."""
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+from PIL import Image
+import pygltflib
+import pytest
+import trimesh
+
+from core.exceptions import GenerationError
+
+
+def test_text_to_3d_procedural_fallback_exports_glb_and_obj(isolated_core):
+    res = isolated_core.text_to_3d.generate(
+        prompt="Create a futuristic military vehicle 3m x 5m x 2m",
+        allow_procedural_fallback=True,
+        export_formats=["glb", "obj"],
+    )
+    assert res["neural_generation"] is False
+    assert res["pipeline"] == "procedural_offline_fallback"
+    assert Path(res["exports"]["glb"]["path"]).is_file()
+    assert Path(res["exports"]["obj"]["path"]).is_file()
+    assert res["geometry"]["valid_geometry"] is True
+    assert res["geometry"]["has_uvs"] is True
+
+
+def test_image_to_3d_input_validation(isolated_core, tmp_path: Path):
+    with pytest.raises(GenerationError):
+        isolated_core.image_to_3d.generate(tmp_path / "does_not_exist.png")
+
+    bad_ext = tmp_path / "bad.txt"
+    bad_ext.write_text("not an image", encoding="utf-8")
+    with pytest.raises(GenerationError):
+        isolated_core.image_to_3d.generate(bad_ext)
+
+
+def test_hunyuan_nested_package_import_layout(isolated_core, tmp_path: Path, monkeypatch):
+    import sys
+
+    repo_root = tmp_path / "third_party" / "Hunyuan3D-2.1"
+    pkg_dir = repo_root / "hy3dshape" / "hy3dshape"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "pipelines.py").write_text("class Hunyuan3DDiTFlowMatchingPipeline:\n    pass\n", encoding="utf-8")
+
+    # Purge any previously loaded hy3dshape module and verify real nested import layout works
+    for mod_name in [m for m in list(sys.modules) if m == "hy3dshape" or m.startswith("hy3dshape.")]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    assert isolated_core.image_to_3d.availability()["source_repo"] is True
+    cls = isolated_core.image_to_3d._import_pipeline_classes()
+    assert cls.__name__ == "Hunyuan3DDiTFlowMatchingPipeline"
+
+
+def test_image_to_3d_mocked_hunyuan_pipeline_and_oom_recovery(isolated_core, tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    img_path = tmp_path / "robot.png"
+    Image.new("RGBA", (128, 128), (220, 40, 60, 255)).save(img_path)
+
+    sample_mesh = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    call_counter = {"n": 0}
+
+    def fake_pipeline(**kwargs):
+        call_counter["n"] += 1
+        if call_counter["n"] == 1:
+            raise RuntimeError("CUDA out of memory during high-res octree")
+        return [sample_mesh]
+
+    fake_torch = types.SimpleNamespace(Generator=lambda: types.SimpleNamespace(manual_seed=lambda s: f"gen_{s}"))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    with (
+        patch.object(isolated_core.models, "acquire", return_value=fake_pipeline),
+        patch.object(isolated_core.models, "clear_cuda_cache"),
+    ):
+        res = isolated_core.image_to_3d.generate(
+            image_path=img_path,
+            steps=30,
+            octree_resolution=320,
+            num_chunks=12000,
+            remove_background=False,
+        )
+
+    assert call_counter["n"] == 2
+    assert res["recovery"]["recovered"] is True
+    assert res["recovery"]["fallback_params"]["octree_resolution"] == 192
+    assert Path(res["glb_path"]).is_file()
+    assert res["geometry"]["valid_geometry"] is True
+    assert res["geometry"]["has_uvs"] is True
+
+    gltf = pygltflib.GLTF2().load(res["glb_path"])
+    assert gltf.meshes[0].primitives[0].attributes.TEXCOORD_0 is not None
+
+
+def test_image_to_3d_color_projection_preview(isolated_core, tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    img_path = tmp_path / "wolf.png"
+    Image.new("RGBA", (128, 128), (110, 120, 140, 255)).save(img_path)
+    sample_mesh = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    fake_torch = types.SimpleNamespace(Generator=lambda: types.SimpleNamespace(manual_seed=lambda s: f"gen_{s}"))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    with (
+        patch.object(isolated_core.models, "acquire", return_value=lambda **kw: [sample_mesh]),
+        patch.object(isolated_core.models, "clear_cuda_cache"),
+    ):
+        res = isolated_core.image_to_3d.generate(
+            image_path=img_path,
+            steps=20,
+            remove_background=False,
+            project_colors=True,
+            export_formats=["glb"],
+        )
+
+    assert res["color_mode"] == "image_projection_preview"
+    gltf = pygltflib.GLTF2().load(res["glb_path"])
+    assert gltf.meshes[0].primitives[0].attributes.TEXCOORD_0 is not None
+    assert len(gltf.materials) == 1
+    assert gltf.materials[0].pbrMetallicRoughness.baseColorTexture is not None
+
+    import base64
+    import io
+
+    tex_idx = gltf.materials[0].pbrMetallicRoughness.baseColorTexture.index
+    img_info = gltf.images[gltf.textures[tex_idx].source]
+    if img_info.bufferView is not None:
+        bv = gltf.bufferViews[img_info.bufferView]
+        raw = gltf.binary_blob()[bv.byteOffset : bv.byteOffset + bv.byteLength]
+    else:
+        raw = base64.b64decode(img_info.uri.split(",", 1)[1])
+    atlas = Image.open(io.BytesIO(raw))
+    assert atlas.size == (1024, 512)
+
+    loaded = trimesh.load(res["glb_path"], force="mesh")
+    uvs = np.asarray(loaded.visual.uv)
+    assert bool((uvs[:, 0] < 0.5).any()) and bool((uvs[:, 0] > 0.5).any())
+
+
+def test_geometry_repair_uv_and_decimation(isolated_core, tmp_path: Path):
+    # Create mesh with a NaN vertex + high poly sphere + floater
+    sphere = trimesh.creation.icosphere(subdivisions=3, radius=1.0)
+    tiny_floater = trimesh.creation.box(extents=(0.01, 0.01, 0.01))
+    tiny_floater.apply_translation((5.0, 5.0, 5.0))
+    dirty = trimesh.util.concatenate([sphere, tiny_floater])
+    src = tmp_path / "dirty_sphere.glb"
+    dirty.export(str(src))
+
+    res = isolated_core.geometry.process(mesh_path=src, optimize=True, target_faces=180, generate_uvs=True)
+    assert res["after_stats"]["valid_geometry"] is True
+    assert res["after_stats"]["has_uvs"] is True
+    assert res["after_stats"]["faces"] < res["before_stats"]["faces"]
+    assert Path(res["mesh_path"]).is_file()
+
+
+def test_pbr_material_generation_and_gltf_packing(isolated_core, tmp_path: Path):
+    box = trimesh.creation.box(extents=(1.2, 1.2, 1.2))
+    src = tmp_path / "crate.glb"
+    box.export(str(src))
+
+    res = isolated_core.texture.apply_material(
+        mesh_path=src,
+        prompt="weathered military armor",
+        resolution=256,
+        prefer_hunyuan_paint=False,
+    )
+    assert res["paint_used"] is False
+    assert res["preset"] == "military_armor"
+    out_glb = Path(res["glb_path"])
+    assert out_glb.is_file()
+
+    gltf = pygltflib.GLTF2().load(str(out_glb))
+    assert len(gltf.materials) == 1
+    assert len(gltf.textures) == 3  # Albedo, ORM, Normal
+    assert gltf.materials[0].pbrMetallicRoughness.baseColorTexture is not None
+    assert gltf.materials[0].pbrMetallicRoughness.metallicRoughnessTexture is not None
+    assert gltf.materials[0].normalTexture is not None
+
+    alb_img = np.asarray(Image.open(res["texture_maps"]["albedo"]))
+    nrm_img = np.asarray(Image.open(res["texture_maps"]["normal"]))
+    assert float(alb_img.std()) > 5.0
+    assert float(nrm_img.std()) > 5.0
+
+    from engines.texture.pbr_generator import generate_pbr_texture_maps
+
+    for extra_preset in ("oak_wood", "carbon_fiber", "cyber_neon_metal", "gold_brass", "titanium_scifi"):
+        sub_dir = tmp_path / f"pbr_{extra_preset}"
+        sub_dir.mkdir()
+        extra = generate_pbr_texture_maps(extra_preset, sub_dir, resolution=128)
+        assert Path(extra["maps"]["albedo"]).is_file()
+        assert Path(extra["maps"]["orm"]).is_file()
+        assert Path(extra["maps"]["normal"]).is_file()
+
+    # Prompt-driven red tint modulation shifts red channel above blue/green
+    red_dir = tmp_path / "pbr_red_tint"
+    red_dir.mkdir()
+    red_maps = generate_pbr_texture_maps("titanium_scifi", red_dir, resolution=128, prompt="red glossy titanium armor")
+    red_arr = np.asarray(Image.open(red_maps["maps"]["albedo"]), dtype=np.float32)
+    assert float(red_arr[..., 0].mean()) > float(red_arr[..., 2].mean()) + 20.0
+
+
+def test_studio_background_matte_and_expanded_procedural_archetypes():
+    from engines.image_to_3d.hunyuan_adapter import _center_and_pad_square, _extract_studio_matte
+    from engines.text_to_3d.pipeline import build_procedural_mesh
+
+    arr = np.full((128, 128, 3), 248, dtype=np.uint8)
+    arr[32:96, 36:92] = (50, 75, 110)
+    matted = _extract_studio_matte(Image.fromarray(arr, mode="RGB"))
+    m_arr = np.asarray(matted)
+    assert int(m_arr[2, 2, 3]) < 16
+    assert int(m_arr[64, 64, 3]) > 220
+
+    squared = _center_and_pad_square(matted, margin_ratio=0.12)
+    assert squared.size[0] == squared.size[1]
+
+    for archetype, prompt in [
+        ("weapon", "medieval sword"),
+        ("character_mech", "sci-fi bipedal mech robot"),
+        ("nature", "stylized pine tree"),
+        ("prop", "industrial metal barrel"),
+    ]:
+        mesh = build_procedural_mesh(prompt=prompt, archetype=archetype)
+        assert len(mesh.vertices) > 16 and len(mesh.faces) > 16
+
+
+def test_hunyuan_low_vram_cpu_offload_after_inference(isolated_core, tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    img_path = tmp_path / "obj.png"
+    Image.new("RGBA", (64, 64), (180, 50, 50, 255)).save(img_path)
+    sample_mesh = trimesh.creation.icosphere(subdivisions=1, radius=0.8)
+    device_moves = []
+
+    class FakePipeline:
+        def to(self, dev):
+            device_moves.append(dev)
+            return self
+
+        def __call__(self, **kwargs):
+            return [sample_mesh]
+
+    fake_pipe = FakePipeline()
+    fake_torch = types.SimpleNamespace(Generator=lambda: types.SimpleNamespace(manual_seed=lambda s: f"gen_{s}"))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    with (
+        patch.object(isolated_core.models, "acquire", return_value=fake_pipe),
+        patch.object(isolated_core.models, "clear_cuda_cache") as clear_mock,
+    ):
+        isolated_core.image_to_3d.generate(
+            image_path=img_path,
+            steps=10,
+            remove_background=False,
+            process_geometry=False,
+            project_colors=False,
+        )
+
+    assert device_moves == ["cuda", "cpu"]
+    assert clear_mock.called
+
+
+def test_chamfered_spaceship_and_cpu_geometry_ao_curvature_baking(isolated_core):
+    from engines.text_to_3d.pipeline import build_procedural_mesh
+
+    ship = build_procedural_mesh(prompt="futuristic sleek spaceship starfighter", archetype="vehicle")
+    assert len(ship.faces) > 80
+    assert float(ship.bounds[0][2]) >= -1e-4  # grounded pivot at Z=0
+
+    baked = isolated_core.geometry.bake_vertex_ao_and_curvature(ship)
+    assert len(baked["vertex_ao"]) == len(ship.vertices)
+    assert len(baked["vertex_curvature"]) == len(ship.vertices)
+    assert float(baked["vertex_ao"].min()) >= 0.15 and float(baked["vertex_ao"].max()) <= 1.0
+
+    # End-to-end CPU bake_maps produces baked PBR texture set + valid GLB
+    src_glb = isolated_core.config.path("output_dir") / "ship_src.glb"
+    ship.export(str(src_glb))
+    bake_res = isolated_core.texture.bake_maps(
+        mesh_path=src_glb,
+        resolution=256,
+        preset="titanium_scifi",
+        prompt="red scratched titanium starfighter",
+        use_blender_cycles=False,
+    )
+    assert bake_res["baked_ao_curvature"] is True
+    assert Path(bake_res["glb_path"]).is_file()
+    for map_key in ("albedo", "roughness", "metallic", "normal", "ao", "orm"):
+        assert Path(bake_res["texture_maps"][map_key]).is_file()

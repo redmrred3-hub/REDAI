@@ -1,0 +1,1010 @@
+"""Stage 7: RED AI Minimal Pro 3D Workstation Interface (Gradio 5/6 + Live Telemetry)."""
+from __future__ import annotations
+
+import argparse
+import html
+import inspect
+import json
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Optional
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import gradio as gr
+from core import RedAIError, get_core
+from engines.texture.pbr_generator import MATERIAL_PRESETS
+
+RED_AI_LOGO = """
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <path d="M12 2.5L21 20H16.6L14.6 15.8H9.4L7.4 20H3L12 2.5Z" fill="#d92638"/>
+  <path d="M12 8.2L10.3 12.6H13.7L12 8.2Z" fill="#14161d"/>
+</svg>
+"""
+
+RED_AI_CSS = """
+:root {
+    --bg: #0c0d11;
+    --panel: #14161d;
+    --surface: #191c25;
+    --well: #0f1117;
+    --line: #232631;
+    --line-hover: #323646;
+    --text: #f3f4f6;
+    --sub: #9ca3af;
+    --muted: #6e7585;
+    --accent: #d92638;
+    --accent-hover: #ea3346;
+}
+body, .gradio-container {
+    background: var(--bg) !important;
+    color: var(--text) !important;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+}
+footer { display: none !important; }
+.gradio-container .contain { max-width: 1460px !important; padding-top: 10px !important; }
+
+/* Subtle desktop panels & soft elevation */
+.block, .form, .panel, [data-testid="block"], .gr-box {
+    background: var(--panel) !important;
+    border: 1px solid var(--line) !important;
+    border-radius: 10px !important;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28) !important;
+}
+.form > .block { border: none !important; background: transparent !important; box-shadow: none !important; padding: 4px 0 !important; }
+.row, .column { gap: 12px !important; }
+
+input, textarea, select, .wrap-inner, .secondary-wrap {
+    background: var(--well) !important;
+    border: 1px solid var(--line) !important;
+    border-radius: 8px !important;
+    color: var(--text) !important;
+    font-size: 0.875rem !important;
+    transition: border-color 0.16s ease, background-color 0.16s ease !important;
+}
+input:focus, textarea:focus, select:focus {
+    border-color: var(--line-hover) !important;
+    background: #141720 !important;
+    box-shadow: none !important;
+    outline: none !important;
+}
+label span, .block > label {
+    color: var(--sub) !important;
+    font-size: 0.75rem !important;
+    font-weight: 500 !important;
+    letter-spacing: 0.01em !important;
+}
+
+/* Dialogs & Accordions */
+[role="dialog"], .modal-box, .accordion {
+    background: var(--panel) !important;
+    border: 1px solid var(--line) !important;
+    border-radius: 10px !important;
+}
+
+/* Clean Pill Tab Strip */
+.tab-nav {
+    border-bottom: 1px solid var(--line) !important;
+    gap: 4px !important;
+    padding-bottom: 6px !important;
+    margin-bottom: 14px !important;
+}
+.tab-nav button {
+    border: 1px solid transparent !important;
+    border-radius: 8px !important;
+    color: var(--sub) !important;
+    font-size: 0.82rem !important;
+    font-weight: 500 !important;
+    padding: 7px 13px !important;
+    background: transparent !important;
+    transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease !important;
+}
+.tab-nav button:hover { color: var(--text) !important; background: var(--surface) !important; }
+.tab-nav button.selected {
+    color: #ffffff !important;
+    font-weight: 600 !important;
+    background: linear-gradient(90deg, rgba(217, 38, 56, 0.25) 0%, rgba(217, 38, 56, 0.84) 100%) !important;
+    border-color: rgba(217, 38, 56, 0.55) !important;
+}
+
+/* Tactile CTA & Secondary Buttons */
+button.primary {
+    background: var(--accent) !important;
+    border: 1px solid #b91c2b !important;
+    border-radius: 8px !important;
+    font-size: 0.84rem !important;
+    font-weight: 600 !important;
+    color: #ffffff !important;
+    transition: background-color 0.15s ease !important;
+}
+button.primary:hover { background: var(--accent-hover) !important; }
+button.secondary {
+    background: var(--surface) !important;
+    border: 1px solid var(--line) !important;
+    border-radius: 8px !important;
+    font-size: 0.82rem !important;
+    color: var(--text) !important;
+    transition: border-color 0.15s ease, background-color 0.15s ease !important;
+}
+button.secondary:hover { border-color: var(--line-hover) !important; background: #202430 !important; }
+
+/* Feature Quick-Card Buttons */
+.quick-card-btn {
+    background: var(--panel) !important;
+    border: 1px solid var(--line) !important;
+    border-radius: 10px !important;
+    padding: 13px 12px !important;
+    color: var(--text) !important;
+    font-weight: 600 !important;
+    font-size: 0.84rem !important;
+    text-align: center !important;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24) !important;
+}
+.quick-card-btn:hover {
+    border-color: var(--accent) !important;
+    background: linear-gradient(180deg, rgba(217, 38, 56, 0.10) 0%, var(--panel) 100%) !important;
+}
+
+/* Subtle Tactile Upload Dropzones (no floating gimmicks) */
+[data-testid="image"] .upload-container,
+[data-testid="file"] .upload-container,
+.upload-button,
+.file-preview-holder,
+[data-testid="image"] > div > div > button,
+[data-testid="file"] > div > button {
+    border: 1px dashed #32323b !important;
+    border-radius: 8px !important;
+    background: #141418 !important;
+    transition: border-color 0.2s ease, background-color 0.2s ease !important;
+}
+[data-testid="image"]:hover .upload-container,
+[data-testid="file"]:hover .upload-container,
+[data-testid="image"] > div > div > button:hover,
+[data-testid="file"] > div > button:hover {
+    border-color: #71717a !important;
+    background: #1a1a20 !important;
+}
+
+/* Minimal Header Bar & Metrics */
+.studio-topbar {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+    padding: 9px 14px; border-radius: 8px;
+    background: var(--panel); border: 1px solid var(--line);
+    margin-bottom: 4px;
+}
+.studio-brand { display: flex; align-items: center; gap: 9px; }
+.studio-title { font-size: 0.9rem; font-weight: 700; letter-spacing: 0.08em; color: var(--text); }
+.studio-sep { color: #3f3f46; }
+.studio-meta { font-size: 0.76rem; color: var(--muted); }
+.studio-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.m-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 5px; font-size: 0.73rem; font-weight: 500;
+    background: var(--well); border: 1px solid var(--line); color: var(--sub);
+}
+.m-pill.ok { color: #e4e4e7; border-color: #2e2e36; }
+.m-pill.warn { color: #fca5a5; border-color: rgba(220, 38, 38, 0.45); }
+.dot-live { width: 6px; height: 6px; border-radius: 50%; background: #22c55e; display: inline-block; }
+
+.m-card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 12px 14px; margin-bottom: 8px;
+}
+.m-card-head {
+    font-size: 0.76rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--sub); margin-bottom: 9px; display: flex; justify-content: space-between; align-items: center;
+}
+.m-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.m-cell { background: var(--well); border: 1px solid #1f1f25; border-radius: 6px; padding: 8px 10px; }
+.m-cell .k { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.m-cell .v { font-size: 0.9rem; font-weight: 600; color: var(--text); margin-top: 2px; word-break: break-word; }
+.m-bar { background: #232329; border-radius: 999px; height: 4px; overflow: hidden; margin-top: 7px; }
+.m-bar-fill { height: 100%; background: var(--accent); transition: width 0.35s ease; }
+
+.m-step {
+    background: var(--well); border-left: 2px solid var(--accent); border-radius: 5px;
+    padding: 8px 10px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 0.8rem;
+}
+.m-logs {
+    max-height: 460px; overflow-y: auto; background: #09090b; border: 1px solid var(--line);
+    border-radius: 6px; padding: 8px 10px; font-family: "JetBrains Mono", Consolas, monospace; font-size: 0.76rem;
+}
+.m-log-line { padding: 4px 2px; border-bottom: 1px solid #16161b; display: flex; gap: 10px; }
+.lvl-INFO { color: #a1a1aa; font-weight: 600; }
+.lvl-WARNING { color: #fbbf24; font-weight: 600; }
+.lvl-ERROR { color: #f87171; font-weight: 600; }
+
+/* Minimal Chatbot Bubbles */
+[data-testid="chatbot"] {
+    background: #09090b !important;
+    border: 1px solid var(--line) !important;
+    border-radius: 8px !important;
+}
+[data-testid="chatbot"] .message {
+    font-size: 0.84rem !important;
+    line-height: 1.48 !important;
+}
+"""
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val if val is not None else ""))
+
+
+def _stat_cell(label: str, value: Any) -> str:
+    return f"<div class='m-cell'><div class='k'>{_esc(label)}</div><div class='v'>{_esc(value)}</div></div>"
+
+
+def _render_topbar_html(core) -> str:
+    hw = core.hardware.snapshot()
+    gpu = hw["gpu"]
+    mem = hw["memory"]
+    bl = core.blender_controller.status()
+    ds = core.image_to_3d.availability()
+    gpu_label = gpu.get("primary_gpu") or "CPU"
+    used_gb = gpu.get("used_vram_gb", 0)
+    free_gb = gpu.get("free_vram_gb", 0)
+    total_gb = gpu.get("total_vram_gb", 0)
+    vram_label = f"Used {used_gb}/{total_gb} GB • {free_gb} free" if total_gb else "CPU"
+    ds_pill = "<span class='m-pill ok'><span class='dot-live'></span>Hunyuan3D-2.1</span>" if (ds["shape_checkpoint"] and gpu.get("cuda_available")) else "<span class='m-pill warn'>Hunyuan3D-2.1</span>"
+    bl_pill = "<span class='m-pill ok'><span class='dot-live'></span>Blender 5.1</span>" if bl["bridge_connected"] else "<span class='m-pill'>Blender 5.1</span>"
+    ue_pill = "<span class='m-pill ok'><span class='dot-live'></span>Unreal Engine 5.8</span>"
+    return (
+        "<div class='studio-topbar'>"
+        "<div class='studio-brand'>"
+        f"{RED_AI_LOGO}"
+        "<span class='studio-title'><span style='color:#d92638'>RED</span> AI CORE</span>"
+        "<span class='studio-sep'>—</span>"
+        "<span class='studio-meta'>3D Creation &amp; Blender 5.1 Automation</span>"
+        "</div>"
+        "<div class='studio-pills'>"
+        f"{ds_pill}{bl_pill}{ue_pill}"
+        f"<span class='m-pill'>{_esc(gpu_label)} ({_esc(vram_label)})</span>"
+        f"<span class='m-pill'>RAM {_esc(mem['ram_available_gb'])}/{_esc(mem['ram_total_gb'])} GB</span>"
+        "</div></div>"
+    )
+
+
+def _render_result_card(title: str, tiles: List[tuple[str, Any]], note: str = "") -> str:
+    grid = "".join(_stat_cell(k, v) for k, v in tiles)
+    note_html = f"<p style='margin:8px 0 0;color:#a1a1aa;font-size:0.8rem'>{_esc(note)}</p>" if note else ""
+    return f"<div class='m-card'><div class='m-card-head'><span>{_esc(title)}</span></div><div class='m-grid'>{grid}</div>{note_html}</div>"
+
+
+def _render_gpu_dashboard(core) -> str:
+    diag = core.diagnostics()
+    gpu = diag["gpu"]
+    mem = diag["memory"]
+    disk = diag["disk"]
+    total_vram = float(gpu.get("total_vram_gb") or 0.0)
+    free_vram = float(gpu.get("free_vram_gb") or 0.0)
+    used_vram = max(0.0, total_vram - free_vram)
+    vram_pct = round((used_vram / total_vram) * 100.0, 1) if total_vram > 0 else 0.0
+    ram_pct = float(mem.get("ram_percent", 0.0))
+    disk_pct = float(disk.get("kaggle_budget_used_pct", 0.0)) if core.config.environment == "kaggle" else float(disk.get("fs_used_pct", 0.0))
+
+    smi = (gpu.get("nvidia_smi_devices") or [{}])[0]
+    gpu_util = smi.get("utilization_pct")
+    gpu_temp = smi.get("temperature_c")
+    util_text = f"{gpu_util}%" if gpu_util is not None else ("Active" if gpu.get("cuda_available") else "Idle")
+    temp_text = f"{gpu_temp}°C" if gpu_temp is not None else "--"
+
+    bars = (
+        "<div class='m-card'>"
+        "<div class='m-card-head'><span>Live Hardware Telemetry</span>"
+        "<span class='m-pill ok'><span class='dot-live'></span>Auto 4s</span></div>"
+        "<div class='m-grid'>"
+        f"<div class='m-cell'><div class='k'>VRAM ({_esc(gpu.get('primary_gpu') or 'None')})</div>"
+        f"<div class='v'>{used_vram:.2f} / {total_vram:.2f} GB</div>"
+        f"<div class='m-bar'><div class='m-bar-fill' style='width:{vram_pct}%'></div></div></div>"
+        f"<div class='m-cell'><div class='k'>GPU Load &amp; Temp</div>"
+        f"<div class='v'>{_esc(util_text)} • {_esc(temp_text)}</div>"
+        f"<div class='m-bar'><div class='m-bar-fill' style='width:{float(gpu_util or 0.0)}%'></div></div></div>"
+        f"<div class='m-cell'><div class='k'>System RAM</div>"
+        f"<div class='v'>{mem['ram_used_gb']} / {mem['ram_total_gb']} GB ({ram_pct}%)</div>"
+        f"<div class='m-bar'><div class='m-bar-fill' style='width:{ram_pct}%'></div></div></div>"
+        f"<div class='m-cell'><div class='k'>Workspace Disk</div>"
+        f"<div class='v'>{disk['workspace_used_gb']} GB ({disk_pct}%)</div>"
+        f"<div class='m-bar'><div class='m-bar-fill' style='width:{min(100.0, disk_pct)}%'></div></div></div>"
+        "</div></div>"
+    )
+
+    deps = diag["dependencies"]
+    dep_badges = "".join(
+        f"<span class='m-pill {'ok' if info.get('installed') else 'warn'}'>{_esc(name)} {_esc(info.get('version') or 'missing')}</span>"
+        for name, info in deps.items()
+    )
+    loaded_models = diag.get("models") or {}
+    model_tiles = "".join(
+        _stat_cell(m_name, "Loaded" if m_info.get("loaded") else f"Lazy ({m_info.get('min_vram_gb', 0)} GB)")
+        for m_name, m_info in loaded_models.items()
+    ) or _stat_cell("Models", "Idle")
+
+    return (
+        bars
+        + "<div class='m-card'><div class='m-card-head'><span>Dataset &amp; Model Slots</span></div><div class='m-grid'>"
+        + _stat_cell("Checkpoint", "Ready" if diag["shape_checkpoint_exists"] else "Missing")
+        + _stat_cell("Config YAML", "Ready" if diag["shape_config_exists"] else "Missing")
+        + _stat_cell("Hunyuan Source", "Ready" if diag["repo_exists"] else "Missing")
+        + model_tiles
+        + "</div></div><div class='m-card'><div class='m-card-head'><span>Dependencies</span></div>"
+        + f"<div class='studio-pills'>{dep_badges}</div></div>"
+    )
+
+
+def _render_logs_html(core, level: str = "ALL") -> str:
+    lvl = None if level == "ALL" else level
+    entries = list(reversed(core.logs.recent_logs(limit=120, level=lvl)))
+    if not entries:
+        return "<div class='m-logs'><div class='m-log-line'>No log entries for this filter.</div></div>"
+    rows = []
+    for e in entries:
+        lv = _esc(e.get("level", "INFO"))
+        rows.append(
+            f"<div class='m-log-line'>"
+            f"<span style='color:#52525b;min-width:136px'>{_esc(e.get('timestamp', '')[:19].replace('T', ' '))}</span>"
+            f"<span class='lvl-{lv}' style='min-width:60px'>{lv}</span>"
+            f"<span style='color:#71717a;min-width:110px'>{_esc(e.get('logger', ''))}</span>"
+            f"<span style='color:#e4e4e7'>{_esc(e.get('message', ''))}</span>"
+            f"</div>"
+        )
+    return f"<div class='m-logs'>{''.join(rows)}</div>"
+
+
+def _library_table_and_choices(core, query: str = ""):
+    assets = core.library.list_assets(query=query, limit=100)
+    rows = []
+    choices = []
+    for a in assets:
+        meta = a.get("metadata") or {}
+        geo = meta.get("geometry") or {}
+        size_kb = round(float(meta.get("size_bytes", 0)) / 1024.0, 1)
+        rows.append([
+            a["asset_id"],
+            a["name"],
+            a["source_type"],
+            (a.get("prompt") or "")[:60],
+            str(geo.get("faces", "-")),
+            f"{size_kb} KB",
+            a["created_at"][:19].replace("T", " "),
+        ])
+        choices.append((f"{a['name']} ({a['asset_id']})", a["asset_id"]))
+    return rows, choices
+
+
+def build_gradio_interface():
+    core = get_core()
+
+    def _file_box(label: str, height: Optional[int] = None, interactive: bool = True):
+        kw: Dict[str, Any] = {"label": label, "interactive": interactive}
+        if height is not None and "height" in inspect.signature(gr.File.__init__).parameters:
+            kw["height"] = height
+        return gr.File(**kw)
+
+    def _resolve_file(file_obj):
+        if isinstance(file_obj, (list, tuple)):
+            file_obj = file_obj[0] if file_obj else None
+        if file_obj is None:
+            return None
+        return getattr(file_obj, "name", file_obj)
+
+    def _assistant_welcome() -> List[Dict[str, str]]:
+        return [
+            {
+                "role": "assistant",
+                "content": (
+                    "**RED AI 3D Maker Assistant ready.**\n"
+                    "Describe a 3D model (`Create a futuristic military armored vehicle`), upload a reference image, "
+                    "ask me to refine (`Make this object more detailed`, `Apply dark carbon fiber PBR material`), "
+                    "audit geometry (`Inspect this mesh`), control **Blender 5.1**, or prepare for **Unreal Engine 5.8**."
+                ),
+            }
+        ]
+
+    def _format_chat_history() -> List[Dict[str, str]]:
+        msgs = core.understanding.context.gradio_chat_messages()
+        return msgs if msgs else _assistant_welcome()
+
+    def _run_command(prompt: str, mode: str, ref_img_input, allow_fallback: bool):
+        text = (prompt or "").strip()
+        if not text and ref_img_input is None and mode != "Inspect Active Mesh":
+            raise gr.Error("Enter a prompt, question, or attach a reference image.")
+        eff_prompt = text
+        if mode == "Inspect Active Mesh" and not text:
+            eff_prompt = "Inspect active mesh topology and UVs"
+        elif mode == "Blender 5.1 Action" and text and "blender" not in text.lower():
+            eff_prompt = f"Open Blender and {text}"
+        elif mode == "Text-to-3D Generation" and text and not text.lower().startswith(("create", "generate", "make", "build")):
+            eff_prompt = f"Create {text}"
+        try:
+            res = core.execute_command(
+                prompt=eff_prompt,
+                image_path=ref_img_input,
+                allow_procedural_fallback=bool(allow_fallback),
+            )
+            plan = res["plan"]
+            gen = res.get("generation") or res.get("geometry") or res.get("texture") or {}
+            mesh = (
+                gen.get("glb_path")
+                or gen.get("mesh_path")
+                or (res.get("unreal_export") or {}).get("exports", {}).get("glb")
+                or core.understanding.context.active_mesh_path
+            )
+            ref_preview = gen.get("reference_image") or plan["resolved_inputs"].get("image_path")
+            sugg = res.get("suggestions") or []
+            while len(sugg) < 3:
+                sugg.append("")
+            card = _render_result_card(
+                "Assistant Execution",
+                [
+                    ("Intent", plan["task_type"]),
+                    ("Engine", plan["selected_model"]),
+                    ("Confidence", f"{int(plan['confidence'] * 100)}%"),
+                    ("Active Asset", Path(mesh).name if mesh else "None"),
+                ],
+                note=(plan.get("enhanced_prompt") if plan["task_type"] == "text_to_3d" else "") or (gen.get("message") or res.get("note") or ""),
+            )
+            return (
+                _format_chat_history(),
+                "",
+                mesh,
+                ref_preview,
+                mesh,
+                card,
+                json.dumps(res, indent=2),
+                _render_topbar_html(core),
+                gr.update(value=sugg[0] or "Inspect active mesh", visible=True),
+                gr.update(value=sugg[1] or "Apply military armor PBR material", visible=True),
+                gr.update(value=sugg[2] or "Prepare this model for Unreal Engine 5.8", visible=True),
+            )
+        except Exception as exc:
+            raise gr.Error(f"{type(exc).__name__}: {exc}")
+
+    def _clear_assistant():
+        core.understanding.context.clear_chat()
+        return _assistant_welcome(), ""
+
+    def _run_text3d(prompt: str, style: str, steps: int, octree: int, seed: int, allow_fallback: bool, project_colors: bool, enhance_p: bool):
+        try:
+            res = core.text_to_3d.generate(
+                prompt=prompt,
+                style=style,
+                steps=int(steps),
+                octree_resolution=int(octree),
+                seed=int(seed),
+                allow_procedural_fallback=bool(allow_fallback),
+                project_colors=bool(project_colors),
+                enhance_prompt=bool(enhance_p),
+            )
+            geo = res.get("geometry") or {}
+            ref_img = res.get("reference_image")
+            card = _render_result_card(
+                "Text-to-3D Result",
+                [
+                    ("Pipeline", res.get("pipeline", "text_to_3d")),
+                    ("Mode", "Neural SD-Turbo -> Hunyuan3D" if res.get("neural_generation") else f"Parametric {res.get('archetype', 'fallback')}"),
+                    ("Verts / Faces", f"{geo.get('vertices', '-')} / {geo.get('faces', '-')}"),
+                    ("Duration", f"{res.get('duration_sec', '-')}s"),
+                ],
+                note=res.get("enhanced_prompt") or res.get("message", ""),
+            )
+            return res["glb_path"], ref_img, res["glb_path"], card, json.dumps(res, indent=2), _render_topbar_html(core)
+        except RedAIError as exc:
+            raise gr.Error(str(exc))
+
+    def _run_image3d(image, steps: int, guidance: float, octree: int, seed: int, rembg: bool, project_colors: bool):
+        if image is None:
+            raise gr.Error("Upload a reference image first.")
+        try:
+            res = core.image_to_3d.generate(
+                image_path=image,
+                steps=int(steps),
+                guidance=float(guidance),
+                octree_resolution=int(octree),
+                seed=int(seed),
+                remove_background=bool(rembg),
+                project_colors=bool(project_colors),
+                export_formats=["glb"],
+            )
+            geo = res.get("geometry") or {}
+            card = _render_result_card(
+                "Image-to-3D Result",
+                [
+                    ("Engine", res.get("engine")),
+                    ("Color", res.get("color_mode")),
+                    ("Verts / Faces", f"{geo.get('vertices', '-')} / {geo.get('faces', '-')}"),
+                    ("Duration", f"{res.get('duration_sec', '-')}s"),
+                ],
+                note=res.get("message", ""),
+            )
+            return res["glb_path"], res["glb_path"], card, json.dumps(res, indent=2), _render_topbar_html(core)
+        except RedAIError as exc:
+            raise gr.Error(str(exc))
+
+    def _process_mesh(mesh_file, optimize: bool, target_faces: int):
+        target = _resolve_file(mesh_file) or core.understanding.context.active_mesh_path
+        if not target:
+            raise gr.Error("Generate or select a 3D model first.")
+        try:
+            res = core.geometry.process(mesh_path=target, optimize=bool(optimize), target_faces=int(target_faces), generate_uvs=True)
+            a = res["after_stats"]
+            b = res["before_stats"]
+            card = _render_result_card(
+                "Geometry Validation",
+                [
+                    ("Faces", f"{b['faces']} -> {a['faces']}"),
+                    ("UVMap", "Ready" if a["has_uvs"] else "Missing"),
+                    ("Valid", "Yes" if a["valid_geometry"] else "Issues"),
+                    ("Extents (m)", str(a["extents_m"])),
+                ],
+            )
+            return res["mesh_path"], res["mesh_path"], card, json.dumps(res, indent=2)
+        except Exception as exc:
+            raise gr.Error(f"{type(exc).__name__}: {exc}")
+
+    def _unreal_prep(mesh_file, name: str, cm_scale: bool):
+        target = _resolve_file(mesh_file) or core.understanding.context.active_mesh_path
+        if not target:
+            raise gr.Error("Generate or select a 3D model first.")
+        try:
+            res = core.unreal_exporter.prepare_asset(mesh_path=target, asset_name=name or None, scale_to_centimeters=bool(cm_scale))
+            card = _render_result_card(
+                "Unreal Engine 5.8 Export",
+                [
+                    ("Asset", res["asset_name"]),
+                    ("UE Scale", f"{res['scale_recommendation']['ue_import_uniform_scale']}x"),
+                    ("GLB", Path(res["exports"]["glb"]).name),
+                    ("FBX", "Exported" if res["exports"]["fbx"]["exported"] else "Use GLB or Blender"),
+                ],
+                note=f"Saved under {res['export_root']}",
+            )
+            return res["exports"]["glb"], card, json.dumps(res, indent=2)
+        except Exception as exc:
+            raise gr.Error(f"{type(exc).__name__}: {exc}")
+
+    def _apply_material(mesh_file, preset: str, prompt: str, res_px: int, ref_image, project_img_colors: bool):
+        target = _resolve_file(mesh_file) or core.understanding.context.active_mesh_path
+        if not target:
+            raise gr.Error("Generate or select a 3D model first.")
+        img_target = _resolve_file(ref_image) or core.understanding.context.active_image_path
+        try:
+            res = core.texture.apply_material(
+                mesh_path=target,
+                preset=preset,
+                prompt=prompt,
+                image_path=img_target,
+                resolution=int(res_px),
+                project_image_colors=bool(project_img_colors),
+            )
+            albedo_preview = (res.get("texture_maps") or {}).get("albedo")
+            card = _render_result_card(
+                "Material Applied",
+                [
+                    ("Engine", res.get("engine")),
+                    ("Preset", res.get("preset")),
+                    ("Resolution", f"{res.get('texture_resolution', res_px)} px"),
+                    ("Size", f"{round(res.get('size_bytes', 0) / 1024.0, 1)} KB"),
+                ],
+            )
+            return res["glb_path"], albedo_preview, res["glb_path"], card, json.dumps(res, indent=2)
+        except Exception as exc:
+            raise gr.Error(f"{type(exc).__name__}: {exc}")
+
+    def _refresh_library(query: str = ""):
+        rows, choices = _library_table_and_choices(core, query)
+        return rows, gr.update(choices=choices, value=choices[0][1] if choices else None)
+
+    def _preview_library_asset(asset_id: Optional[str]):
+        if not asset_id:
+            raise gr.Error("Select an asset first.")
+        item = core.library.get_asset(asset_id)
+        if not item:
+            raise gr.Error("Asset not found.")
+        mesh = item["mesh_path"]
+        core.understanding.context.active_mesh_path = mesh
+        card = _render_result_card(
+            item["name"],
+            [
+                ("ID", item["asset_id"]),
+                ("Source", item["source_type"]),
+                ("Created", item["created_at"][:19].replace("T", " ")),
+                ("Prompt", item.get("prompt") or "-"),
+            ],
+        )
+        return mesh, mesh, card
+
+    def _delete_library_asset(asset_id: Optional[str], query: str = ""):
+        if asset_id:
+            core.library.delete_asset(asset_id)
+        return _refresh_library(query)
+
+    def _blender_run(prompt: str, live_exec: bool, confirm_dest: bool):
+        try:
+            plan = core.blender_intelligence.translate(prompt=prompt, confirm_destructive=bool(confirm_dest))
+            steps_html = "".join(
+                f"<div class='m-step'><span><strong>{_esc(op['action'])}</strong> — {_esc(op.get('params', {}))}</span>"
+                f"<span class='m-pill {'warn' if op.get('destructive') else 'ok'}'>{'DESTRUCTIVE' if op.get('destructive') else 'SAFE'}</span></div>"
+                for op in plan["operations"]
+            )
+            bundle_file = None
+            if live_exec:
+                exec_res = core.blender_controller.execute_batch(plan["operations"], confirm_destructive=bool(confirm_dest))
+                summary = _render_result_card(
+                    "Blender Execution",
+                    [("Live", str(exec_res.get("executed_live"))), ("Actions", exec_res.get("operation_count", 0))],
+                    note=exec_res.get("reason", "Executed on live Blender 5.1 bridge."),
+                )
+                raw = json.dumps({"plan": plan, "execution": exec_res}, indent=2)
+                if exec_res.get("bundle_path"):
+                    bundle_file = exec_res["bundle_path"]
+            else:
+                bundle = core.blender_intelligence.save_instruction_bundle(plan)
+                bundle_file = str(bundle)
+                summary = _render_result_card(
+                    "Blender Action Plan",
+                    [("Target", f"Blender {plan['target_blender_version']}"), ("Actions", len(plan["operations"])), ("Bundle", bundle.name)],
+                    note="Download bundle for offline PC or enable live Blender bridge.",
+                )
+                raw = json.dumps({"plan": plan, "bundle_path": bundle_file}, indent=2)
+            return summary + f"<div>{steps_html}</div>", bundle_file, raw
+        except RedAIError as exc:
+            raise gr.Error(str(exc))
+
+    def _save_settings(steps, guidance, octree, flashvdm, rembg, max_faces, pbr_res, ue_scale, blender_exe):
+        core.config.set("generation.default_steps", int(steps))
+        core.config.set("generation.default_guidance", float(guidance))
+        core.config.set("generation.default_octree_resolution", int(octree))
+        core.config.set("generation.enable_flashvdm", bool(flashvdm))
+        core.config.set("generation.enable_background_removal", bool(rembg))
+        core.config.set("geometry.target_max_faces", int(max_faces))
+        core.config.set("materials.default_texture_resolution", int(pbr_res))
+        core.config.set("unreal.unit_scale_cm", float(ue_scale))
+        core.config.set("blender.executable_path", str(blender_exe or "").strip())
+        saved_path = core.config.save_user_config()
+        card = _render_result_card(
+            "Settings Saved",
+            [("File", saved_path.name), ("Steps", steps), ("Octree", octree), ("FlashVDM", "On" if flashvdm else "Off")],
+            note=f"Saved to {saved_path}",
+        )
+        return card, json.dumps(core.config.to_dict(), indent=2), _render_topbar_html(core)
+
+    def _create_backup():
+        res = core.storage.create_backup_archive(include_outputs=True)
+        card = _render_result_card(
+            "Backup Created",
+            [
+                ("Archive", Path(res["backup_path"]).name),
+                ("Files", res["file_count"]),
+                ("Size", f"{round(res['size_bytes'] / (1024 * 1024), 2)} MB"),
+                ("Verified", "Yes" if res["verified"] else "No"),
+            ],
+            note="Download this backup ZIP before closing Kaggle.",
+        )
+        return res["backup_path"], card
+
+    def _unload_gpu_models():
+        count = core.models.unload_all()
+        core.models.clear_cuda_cache()
+        return _render_gpu_dashboard(core), f"Unloaded {count} model(s) and cleared CUDA cache.", _render_topbar_html(core)
+
+    def _live_tick():
+        return _render_topbar_html(core), _render_gpu_dashboard(core)
+
+    blocks_params = inspect.signature(gr.Blocks.__init__).parameters
+    blocks_kwargs: Dict[str, Any] = {"title": "RED AI Studio"}
+    if "theme" in blocks_params:
+        blocks_kwargs["theme"] = gr.themes.Base()
+    if "css" in blocks_params:
+        blocks_kwargs["css"] = RED_AI_CSS
+
+    init_rows, init_choices = _library_table_and_choices(core)
+
+    with gr.Blocks(**blocks_kwargs) as demo:
+        hero_banner = gr.HTML(_render_topbar_html(core))
+        telemetry_timer = gr.Timer(value=4.0) if hasattr(gr, "Timer") else None
+
+        with gr.Tabs() as main_tabs:
+            with gr.Tab("Dashboard", id="dashboard"):
+                # Top Row: 5 Quick-Access Feature Cards
+                with gr.Row():
+                    q_t23d = gr.Button("Text to 3D — Create from text", elem_classes=["quick-card-btn"])
+                    q_i23d = gr.Button("Image to 3D — Convert image to 3D", elem_classes=["quick-card-btn"])
+                    q_prev = gr.Button("3D Preview — View, edit & export", elem_classes=["quick-card-btn"])
+                    q_mat = gr.Button("Materials — PBR textures & shaders", elem_classes=["quick-card-btn"])
+                    q_bl = gr.Button("Blender Control — Automate Blender 5.1", elem_classes=["quick-card-btn"])
+
+                # Prominent AI Command Input Section
+                with gr.Group():
+                    with gr.Row():
+                        cmd_in = gr.Textbox(
+                            label="AI Command",
+                            placeholder="Create a futuristic military vehicle...",
+                            scale=5,
+                        )
+                        cmd_mode = gr.Dropdown(
+                            choices=[
+                                "RED AI Natural-Language Command",
+                                "Text-to-3D Generation",
+                                "Inspect Active Mesh",
+                                "Blender 5.1 Action",
+                            ],
+                            value="RED AI Natural-Language Command",
+                            label="Mode",
+                            scale=2,
+                        )
+                        cmd_btn = gr.Button("Execute Command", variant="primary", scale=1)
+                    with gr.Row():
+                        sugg1 = gr.Button("Create a futuristic military vehicle", size="sm")
+                        sugg2 = gr.Button("Build a sci-fi bipedal mech robot", size="sm")
+                        sugg3 = gr.Button("Inspect active mesh topology and UVs", size="sm")
+                        cmd_fallback = gr.Checkbox(value=True, label="CPU 3D fallback if no CUDA")
+                        cmd_clear = gr.Button("Clear", size="sm", scale=0)
+                    with gr.Accordion("Attach Reference Image (optional)", open=False):
+                        cmd_img = gr.Image(label="Reference Image", type="filepath", height=150)
+
+                chatbot_params = inspect.signature(gr.Chatbot.__init__).parameters
+                cb_kwargs: Dict[str, Any] = {
+                    "label": "Execution Plan & Assistant Output",
+                    "value": _format_chat_history(),
+                    "height": 340,
+                }
+                if "type" in chatbot_params:
+                    cb_kwargs["type"] = "messages"
+                if "render_markdown" in chatbot_params:
+                    cb_kwargs["render_markdown"] = True
+
+                # Two Clearly Separated Side-by-Side Workspace Panels
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        dash_3d = gr.Model3D(label="3D Viewport", height=460)
+                        dash_dl = _file_box("Download Output GLB", height=84, interactive=False)
+                    with gr.Column(scale=1):
+                        dash_card = gr.HTML(_render_result_card("Execution Plan & Output", [("Status", "No execution yet")], "Run a command above to generate or inspect a 3D model."))
+                        chat_box = gr.Chatbot(**cb_kwargs)
+                        dash_ref_img = gr.Image(label="Concept Preview", interactive=False, height=130)
+                        with gr.Accordion("Raw JSON", open=False):
+                            dash_out = gr.Code(label="Response JSON", language="json")
+
+                cmd_outputs = [chat_box, cmd_in, dash_3d, dash_ref_img, dash_dl, dash_card, dash_out, hero_banner, sugg1, sugg2, sugg3]
+                cmd_btn.click(_run_command, inputs=[cmd_in, cmd_mode, cmd_img, cmd_fallback], outputs=cmd_outputs, concurrency_limit=1, concurrency_id="gpu")
+                cmd_in.submit(_run_command, inputs=[cmd_in, cmd_mode, cmd_img, cmd_fallback], outputs=cmd_outputs, concurrency_limit=1, concurrency_id="gpu")
+                cmd_clear.click(_clear_assistant, outputs=[chat_box, cmd_in], queue=False)
+                for s_btn in (sugg1, sugg2, sugg3):
+                    s_btn.click(lambda label: label, inputs=[s_btn], outputs=[cmd_in], queue=False)
+                q_t23d.click(lambda: gr.Tabs(selected="text_to_3d"), outputs=[main_tabs], queue=False)
+                q_i23d.click(lambda: gr.Tabs(selected="image_to_3d"), outputs=[main_tabs], queue=False)
+                q_prev.click(lambda: gr.Tabs(selected="preview"), outputs=[main_tabs], queue=False)
+                q_mat.click(lambda: gr.Tabs(selected="materials"), outputs=[main_tabs], queue=False)
+                q_bl.click(lambda: gr.Tabs(selected="blender"), outputs=[main_tabs], queue=False)
+
+            with gr.Tab("Text-to-3D", id="text_to_3d"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        t_prompt = gr.Textbox(label="Prompt", placeholder="Futuristic military armored vehicle")
+                        t_style = gr.Textbox(label="Style", value="realistic")
+                        with gr.Row():
+                            t_steps = gr.Slider(10, 50, value=int(core.config.get("generation.default_steps", 25)), step=5, label="3D Steps")
+                            t_seed = gr.Number(value=1234, label="Seed")
+                        t_octree = gr.Radio([192, 256, 320, 384], value=int(core.config.get("generation.default_octree_resolution", 256)), label="Resolution")
+                        t_enhance = gr.Checkbox(value=True, label="AI-enhance prompt for clean single-object 3D studio render")
+                        t_proj = gr.Checkbox(value=True, label="Project concept colors onto 3D mesh")
+                        t_fallback = gr.Checkbox(value=True, label="Allow CPU parametric fallback if neural GPU/T2I unavailable")
+                        t_btn = gr.Button("Generate 3D", variant="primary")
+                        t_ref_img = gr.Image(label="Generated Concept Image", interactive=False, height=200)
+                        t_card = gr.HTML()
+                        t_dl = _file_box("Download GLB", height=90, interactive=False)
+                    with gr.Column(scale=2):
+                        t_model = gr.Model3D(label="3D Preview", height=580)
+                with gr.Accordion("Details", open=False):
+                    t_status = gr.Code(label="Result JSON", language="json")
+                t_btn.click(_run_text3d, [t_prompt, t_style, t_steps, t_octree, t_seed, t_fallback, t_proj, t_enhance], [t_model, t_ref_img, t_dl, t_card, t_status, hero_banner], concurrency_limit=1, concurrency_id="gpu")
+
+            with gr.Tab("Image-to-3D", id="image_to_3d"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        i_img = gr.Image(label="Reference Image", type="filepath", height=230)
+                        with gr.Row():
+                            i_steps = gr.Slider(10, 50, value=int(core.config.get("generation.default_steps", 25)), step=5, label="Steps")
+                            i_cfg = gr.Slider(1.0, 8.0, value=5.0, step=0.5, label="Guidance")
+                        with gr.Row():
+                            i_oct = gr.Radio([192, 256, 320, 384], value=int(core.config.get("generation.default_octree_resolution", 256)), label="Resolution")
+                            i_seed = gr.Number(value=1234, label="Seed")
+                        i_rembg = gr.Checkbox(value=True, label="Remove Background (RGB)")
+                        i_proj_color = gr.Checkbox(value=True, label="Project Input Colors (Preview)")
+                        i_btn = gr.Button("Generate 3D", variant="primary")
+                        i_card = gr.HTML()
+                        i_dl = _file_box("Download GLB", height=90, interactive=False)
+                    with gr.Column(scale=2):
+                        i_model = gr.Model3D(label="3D Viewport", height=580)
+                with gr.Accordion("Details", open=False):
+                    i_status = gr.Code(label="Result JSON", language="json")
+                i_btn.click(_run_image3d, [i_img, i_steps, i_cfg, i_oct, i_seed, i_rembg, i_proj_color], [i_model, i_dl, i_card, i_status, hero_banner], concurrency_limit=1, concurrency_id="gpu")
+
+            with gr.Tab("3D Preview", id="preview"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        p_file = _file_box("Mesh File (uses active mesh if empty)", height=110)
+                        with gr.Row():
+                            p_opt = gr.Checkbox(value=False, label="Decimate / Optimize")
+                            p_faces = gr.Number(value=25000, label="Target Faces")
+                        p_btn = gr.Button("Repair Geometry & Unwrap UVs", variant="primary")
+                        with gr.Row():
+                            ue_name = gr.Textbox(label="UE 5.8 Name", placeholder="SM_Asset")
+                            ue_cm = gr.Checkbox(value=False, label="Scale 100x (cm)")
+                        ue_btn = gr.Button("Prepare Unreal 5.8 Export")
+                        p_card = gr.HTML()
+                        p_dl = _file_box("Download Asset", height=90, interactive=False)
+                    with gr.Column(scale=2):
+                        p_model = gr.Model3D(label="Mesh Viewport", height=560)
+                with gr.Accordion("Technical Report", open=False):
+                    p_report = gr.Code(label="Report JSON", language="json")
+                p_btn.click(_process_mesh, [p_file, p_opt, p_faces], [p_model, p_dl, p_card, p_report])
+                ue_btn.click(_unreal_prep, [p_file, ue_name, ue_cm], [p_dl, p_card, p_report])
+
+            with gr.Tab("Materials", id="materials"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        with gr.Row():
+                            m_file = _file_box("Mesh (optional)", height=130)
+                            m_img = gr.Image(label="Image (optional)", type="filepath", height=130)
+                        m_proj = gr.Checkbox(value=False, label="Project Image Colors instead of PBR Preset")
+                        with gr.Row():
+                            m_preset = gr.Dropdown(choices=list(MATERIAL_PRESETS.keys()), value="military_armor", label="PBR Preset")
+                            m_res = gr.Radio([512, 1024], value=1024, label="Texture Size")
+                        m_prompt = gr.Textbox(label="Material Prompt", placeholder="weathered olive military armor")
+                        m_btn = gr.Button("Apply Material", variant="primary")
+                        m_tex_prev = gr.Image(label="Generated Albedo Texture", interactive=False, height=160)
+                        m_card = gr.HTML()
+                        m_dl = _file_box("Download Textured GLB", height=90, interactive=False)
+                    with gr.Column(scale=2):
+                        m_model = gr.Model3D(label="Material Viewport", height=580)
+                with gr.Accordion("Material Details", open=False):
+                    m_out = gr.Code(label="Report JSON", language="json")
+                m_btn.click(_apply_material, [m_file, m_preset, m_prompt, m_res, m_img, m_proj], [m_model, m_tex_prev, m_dl, m_card, m_out], concurrency_limit=1, concurrency_id="gpu")
+
+            with gr.Tab("Model Library"):
+                with gr.Row():
+                    lib_q = gr.Textbox(label="Search", placeholder="Search assets...", scale=4)
+                    lib_btn = gr.Button("Refresh", variant="primary", scale=1)
+                lib_table = gr.Dataframe(
+                    headers=["Asset ID", "Name", "Type", "Prompt", "Faces", "Size", "Created"],
+                    value=init_rows,
+                    interactive=False,
+                    label="Catalog",
+                )
+                with gr.Row():
+                    lib_pick = gr.Dropdown(choices=init_choices, value=init_choices[0][1] if init_choices else None, label="Select Asset", scale=3)
+                    lib_load_btn = gr.Button("Preview", variant="primary", scale=1)
+                    lib_del_btn = gr.Button("Delete", scale=1)
+                with gr.Row():
+                    lib_3d = gr.Model3D(label="Viewport", height=420)
+                    with gr.Column():
+                        lib_card = gr.HTML()
+                        lib_dl = _file_box("Download", height=90, interactive=False)
+                lib_btn.click(_refresh_library, [lib_q], [lib_table, lib_pick])
+                lib_load_btn.click(_preview_library_asset, [lib_pick], [lib_3d, lib_dl, lib_card])
+                lib_del_btn.click(_delete_library_asset, [lib_pick, lib_q], [lib_table, lib_pick])
+
+            with gr.Tab("Blender Control", id="blender"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        b_prompt = gr.Textbox(label="Blender 5.1 Instruction", placeholder="Rig biped armature + turntable 120 frames / Bake AO + Normal / HOps bevel / Unreal FBX")
+                        with gr.Row():
+                            b_q1 = gr.Button("HOps + BoxCutter")
+                            b_q2 = gr.Button("Bake AO + Normal")
+                            b_q3 = gr.Button("Rig + Turntable")
+                            b_q4 = gr.Button("Unreal FBX")
+                        b_live = gr.Checkbox(value=False, label="Execute on Live Blender 5.1 Bridge")
+                        b_conf = gr.Checkbox(value=False, label="Confirm Destructive Operations")
+                        b_btn = gr.Button("Run Blender Action", variant="primary")
+                        b_dl = _file_box("Instruction Bundle", height=90, interactive=False)
+                    with gr.Column(scale=1):
+                        b_cards = gr.HTML(_render_result_card("Blender 5.1 Bridge", [("Mode", "Allowlisted bpy Actions")], "Enter an instruction or pick a preset."))
+                with gr.Accordion("Raw Payload", open=False):
+                    b_out = gr.Code(label="Payload JSON", language="json")
+                b_q1.click(lambda: "Cut 3 vents on front with boxcutter, hard ops bevel width 0.02, unwrap UVs", outputs=[b_prompt])
+                b_q2.click(lambda: "Unwrap UVs, bake AO and normal textures 1024px", outputs=[b_prompt])
+                b_q3.click(lambda: "Add biped rig armature, animate turntable 120 frames, add camera and studio lighting", outputs=[b_prompt])
+                b_q4.click(lambda: "Prepare this asset for Unreal Engine", outputs=[b_prompt])
+                b_btn.click(_blender_run, [b_prompt, b_live, b_conf], [b_cards, b_dl, b_out])
+
+            with gr.Tab("Settings"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        s_steps = gr.Slider(10, 50, value=int(core.config.get("generation.default_steps", 25)), step=5, label="Default Steps")
+                        s_guidance = gr.Slider(1.0, 10.0, value=float(core.config.get("generation.default_guidance", 5.0)), step=0.5, label="Default Guidance")
+                        s_octree = gr.Radio([192, 256, 320, 384], value=int(core.config.get("generation.default_octree_resolution", 256)), label="Default Resolution")
+                        s_flash = gr.Checkbox(value=bool(core.config.get("generation.enable_flashvdm", True)), label="Enable FlashVDM Fast Decoding")
+                        s_rembg = gr.Checkbox(value=bool(core.config.get("generation.enable_background_removal", True)), label="Enable Background Removal")
+                    with gr.Column(scale=1):
+                        s_faces = gr.Number(value=int(core.config.get("geometry.target_max_faces", 100000)), label="Target Max Faces")
+                        s_pbr_res = gr.Radio([512, 1024, 2048], value=int(core.config.get("materials.default_texture_resolution", 1024)), label="Default Texture Resolution")
+                        s_ue_scale = gr.Number(value=float(core.config.get("unreal.unit_scale_cm", 100.0)), label="Unreal Unit Scale (cm)")
+                        s_blender_exe = gr.Textbox(value=str(core.config.get("blender.executable_path", "") or ""), label="Blender 5.1 Path")
+                with gr.Row():
+                    s_save_btn = gr.Button("Save Settings", variant="primary")
+                    s_bkp_btn = gr.Button("Create Backup ZIP")
+                s_card = gr.HTML()
+                s_bkp_file = _file_box("Download Backup ZIP", height=90, interactive=False)
+                with gr.Accordion("Raw Config", open=False):
+                    s_out = gr.Code(label="Active Config", language="json", value=json.dumps(core.config.to_dict(), indent=2))
+                s_save_btn.click(
+                    _save_settings,
+                    [s_steps, s_guidance, s_octree, s_flash, s_rembg, s_faces, s_pbr_res, s_ue_scale, s_blender_exe],
+                    [s_card, s_out, hero_banner],
+                )
+                s_bkp_btn.click(_create_backup, outputs=[s_bkp_file, s_card])
+
+            with gr.Tab("GPU Monitor"):
+                with gr.Row():
+                    g_btn = gr.Button("Refresh", variant="primary")
+                    g_unload_btn = gr.Button("Unload Models & Free VRAM")
+                g_status_msg = gr.Textbox(label="Status", interactive=False)
+                g_html = gr.HTML(_render_gpu_dashboard(core))
+                with gr.Accordion("Raw Telemetry", open=False):
+                    g_raw = gr.Code(label="Diagnostics", language="json", value=json.dumps(core.diagnostics(), indent=2))
+                g_btn.click(
+                    lambda: (_render_gpu_dashboard(core), json.dumps(core.diagnostics(), indent=2), _render_topbar_html(core)),
+                    outputs=[g_html, g_raw, hero_banner],
+                    queue=False,
+                )
+                g_unload_btn.click(_unload_gpu_models, outputs=[g_html, g_status_msg, hero_banner], queue=False)
+
+            with gr.Tab("Logs"):
+                with gr.Row():
+                    l_lvl = gr.Radio(["ALL", "INFO", "WARNING", "ERROR"], value="ALL", label="Filter", scale=4)
+                    l_btn = gr.Button("Refresh", variant="primary", scale=1)
+                l_html = gr.HTML(_render_logs_html(core, "ALL"))
+                l_btn.click(lambda lvl: _render_logs_html(core, lvl), inputs=[l_lvl], outputs=[l_html], queue=False)
+                l_lvl.change(lambda lvl: _render_logs_html(core, lvl), inputs=[l_lvl], outputs=[l_html], queue=False)
+
+        if telemetry_timer is not None:
+            telemetry_timer.tick(_live_tick, outputs=[hero_banner, g_html], queue=False, show_progress="hidden")
+
+    return demo
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Launch RED AI Studio Interface")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--share", action="store_true", help="Enable public share URL (recommended on Kaggle)")
+    parser.add_argument("--ui", choices=["desktop", "gradio"], default="desktop", help="Launch Desktop Web Studio (default) or standalone Gradio UI")
+    args = parser.parse_args()
+
+    core = get_core()
+    share = bool(args.share or core.config.environment == "kaggle")
+
+    if args.ui == "desktop":
+        from browser.server import launch_studio_server
+
+        launch_studio_server(host=args.host, port=args.port, share=share, mount_gradio=True)
+        return
+
+    demo = build_gradio_interface()
+    launch_params = inspect.signature(demo.launch).parameters
+    launch_kwargs: Dict[str, Any] = {
+        "server_name": args.host,
+        "server_port": args.port,
+        "share": share,
+        "show_error": True,
+    }
+    if "theme" not in inspect.signature(gr.Blocks.__init__).parameters and "theme" in launch_params:
+        launch_kwargs["theme"] = gr.themes.Base()
+    if "css" not in inspect.signature(gr.Blocks.__init__).parameters and "css" in launch_params:
+        launch_kwargs["css"] = RED_AI_CSS
+
+    if hasattr(demo, "queue"):
+        q_params = inspect.signature(demo.queue).parameters
+        q_kwargs: Dict[str, Any] = {"max_size": 16}
+        if "default_concurrency_limit" in q_params:
+            q_kwargs["default_concurrency_limit"] = 4
+        demo.queue(**q_kwargs)
+
+    demo.launch(**launch_kwargs)
+
+
+if __name__ == "__main__":
+    main()
