@@ -95,10 +95,26 @@ class TaskManager:
                     rec.finished_at = datetime.now(timezone.utc).isoformat()
                 raise
 
-        future = self._executor.submit(_runner)
-        with self._lock:
-            self._futures[rec.task_id] = future
-        return rec
+        # Retry if executor was shut down (can happen during server cleanup)
+        for attempt in range(3):
+            try:
+                future = self._executor.submit(_runner)
+                with self._lock:
+                    self._futures[rec.task_id] = future
+                return rec
+            except RuntimeError as e:
+                if "cannot schedule new futures after shutdown" in str(e):
+                    # Re-create the executor if it was shut down
+                    if attempt < 2:
+                        import time
+                        time.sleep(0.1)
+                        self._executor = ThreadPoolExecutor(
+                            max_workers=2,
+                            thread_name_prefix="redai-task",
+                        )
+                        continue
+                raise
+        raise RuntimeError("Failed to submit task after retries")
 
     def run_sync(
         self,
@@ -142,4 +158,5 @@ class TaskManager:
         return [item.to_dict() for item in reversed(items)]
 
     def shutdown(self) -> None:
-        self._executor.shutdown(wait=False)
+        # wait=True ensures all submitted tasks complete before shutdown
+        self._executor.shutdown(wait=True)
